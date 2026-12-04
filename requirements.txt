@@ -331,11 +331,11 @@ llama-index-llms-openrouter==0.5.0
     #   txt2stix
 llama-index-workflows==2.16.1
     # via llama-index-core
-lxml[html-clean]==6.1.0
+lxml[html-clean]==6.2.1
     # via
     #   lxml-html-clean
     #   readability-lxml
-lxml-html-clean==0.4.4
+lxml-html-clean==0.4.7
     # via
     #   file2txt
     #   lxml
