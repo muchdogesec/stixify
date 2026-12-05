@@ -310,10 +310,15 @@ def replace_object_values(file, values):
 def process_uploaded_objects_hook(instance, collection_name, objects, **kwargs):
     """Collect values for a job or persist values for standalone graph imports."""
     collected = _collected_object_values.get()
+    logging.info("Processing %d objects for ObjectValue extraction", len(objects))
     rows = []
     for obj in objects:
         file_uuid = obj.get("_stixify_report_id", "").removeprefix("report--")
-        if not file_uuid or (collected is not None and file_uuid != collected[0]):
+        if not file_uuid:
+            if collected is None:
+                logging.warning("Object %s does not have a valid _stixify_report_id, skipping", obj.get("id"))
+            continue
+        if collected is not None and file_uuid != collected[0]:
             continue
         metadata = extract_object_metadata(obj)
         if not metadata["values"]:
@@ -330,7 +335,8 @@ def process_uploaded_objects_hook(instance, collection_name, objects, **kwargs):
 def persist_object_values(rows):
     if not rows:
         return
-    ObjectValue.objects.bulk_create(rows, ignore_conflicts=True)
+    created = ObjectValue.objects.bulk_create(rows, ignore_conflicts=True)
+    logging.info("Created %d ObjectValue records for %d objects", len(created), len(rows))
     marked = (
         ObjectValue.objects.filter(
             stix_id__in={row.stix_id for row in rows},

@@ -1,23 +1,29 @@
 import json
+import os
 import threading
 import time
 from contextlib import contextmanager
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from django.core.files.base import ContentFile
 from django.db import close_old_connections, connection, transaction
 
 from stixify.web.models import File, Job, JobState, JobType, ObjectValue
-from stixify.worker import process_post as worker
+from stixify.worker import process_post as worker, upload_lock as upload_lock_module
 from stixify.worker.upload_lock import upload_lock
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
 @pytest.mark.parametrize("contended", [False, True])
-def test_same_report_replay(stixify_file, contended):
+def test_same_report_replay(stixify_file, contended, settings, monkeypatch):
+    redis_url = os.environ.get("STIXIFY_TEST_REDIS_URL")
+    if not redis_url:
+        pytest.skip("Set STIXIFY_TEST_REDIS_URL to run the contention replay")
+    settings.CELERY_BROKER_URL = redis_url
+    monkeypatch.setattr(upload_lock_module, "UPLOAD_LOCK_KEY", f"stixify:test:upload-lock:{uuid4()}")
     file = stixify_file
     file.profile.extractions = ["pattern_ipv4_address_only"]
     file.profile.generate_pdf = False
