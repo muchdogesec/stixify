@@ -1,9 +1,13 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from stix2 import IPv4Address
 from stix2extensions import BankAccount
 from datetime import datetime
 from typing import List, Dict, Tuple, Callable
 import logging
 
+from django.db import connection, transaction
+from django.db.models import Exists, OuterRef
 from dogesec_commons.objects.helpers import TLP_VISIBLE_TO_ALL
 from stix2arango.stix2arango.stix2arango import post_upload_hook
 from stixify.web.models import ObjectValue
@@ -254,58 +258,85 @@ def extract_object_metadata(obj: dict) -> dict:
     return retval
 
 
+_collected_object_values = ContextVar("stixify_object_values", default=None)
+
+
+@contextmanager
+def collect_object_values(file_id):
+    values = {}
+    token = _collected_object_values.set((str(file_id), values))
+    try:
+        yield values
+    finally:
+        _collected_object_values.reset(token)
+
+
+@transaction.atomic
+def replace_object_values(file, values):
+    existing = file.object_values.all()
+    old_ids = set(existing.values_list("stix_id", flat=True))
+    affected_ids = sorted(old_ids | values.keys())
+    if not affected_ids:
+        return
+
+    # Serialize canonical-row changes for shared STIX IDs in a stable order.
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT pg_advisory_xact_lock(lock_id)
+            FROM (
+                SELECT DISTINCT hashtextextended(stix_id, 0) AS lock_id
+                FROM unnest(%s::text[]) AS ids(stix_id)
+                ORDER BY lock_id
+            ) locks
+            """,
+            [affected_ids],
+        )
+    existing.delete()
+    persist_object_values([ObjectValue(file=file, **value) for value in values.values()])
+    removed = old_ids - values.keys()
+    if removed:
+        canonical = ObjectValue.objects.filter(stix_id=OuterRef("stix_id"), is_dupe=False)
+        replacements = (
+            ObjectValue.objects.filter(stix_id__in=removed)
+            .filter(~Exists(canonical))
+            .order_by("stix_id", "-id")
+            .distinct("stix_id")
+        )
+        ObjectValue.objects.filter(pk__in=replacements.values("pk")).update(is_dupe=False)
+
+
 @post_upload_hook(fail_on_error=True)
 def process_uploaded_objects_hook(instance, collection_name, objects, **kwargs):
-    """
-    Post-upload hook that processes uploaded STIX objects into the ObjectValue table.
-
-    This hook is called after objects are uploaded to ArangoDB and extracts metadata
-    from each object to store in the ObjectValue model for efficient querying.
-
-    Args:
-        instance: The Stix2Arango instance
-        collection_name: The name of the collection uploaded to
-        objects: List of objects that were uploaded
-        **kwargs: Additional keyword arguments including inserted_ids, existing_objects
-    """
-
-    logging.info(f"Processing {len(objects)} objects for ObjectValue extraction")
-
-    # Build list of ObjectValue instances to create
-    object_values_to_create = []
-
+    """Collect values for a job or persist values for standalone graph imports."""
+    collected = _collected_object_values.get()
+    rows = []
     for obj in objects:
-        file_uuid = obj.get("_stixify_report_id", "").replace("report--", "")
-        if not file_uuid:
-            logging.warning(f"Object {obj.get('id')} does not have a valid _stixify_report_id, skipping")
+        file_uuid = obj.get("_stixify_report_id", "").removeprefix("report--")
+        if not file_uuid or (collected is not None and file_uuid != collected[0]):
             continue
-
         metadata = extract_object_metadata(obj)
         if not metadata["values"]:
             continue
-        object_values_to_create.append(
-            ObjectValue(
-                file_id=file_uuid,
-                **metadata,
-                is_dupe=False,
-            )
-        )
+        if collected is None:
+            rows.append(ObjectValue(file_id=file_uuid, **metadata))
+        else:
+            collected[1].setdefault(metadata["stix_id"], metadata)
 
-    # Bulk create with ignore_conflicts to handle duplicates
-    if object_values_to_create:
-        created = ObjectValue.objects.bulk_create(
-            object_values_to_create, ignore_conflicts=True
-        )
-        new_dupes = ObjectValue.objects.filter(
-            stix_id__in=[obj.stix_id for obj in created],
+    if collected is None:
+        persist_object_values(rows)
+
+
+def persist_object_values(rows):
+    if not rows:
+        return
+    ObjectValue.objects.bulk_create(rows, ignore_conflicts=True)
+    marked = (
+        ObjectValue.objects.filter(
+            stix_id__in={row.stix_id for row in rows},
             is_dupe=False,
-        ).exclude(
-            file_id__in=[obj.file_id for obj in created],
         )
-        new_dupes.update(is_dupe=True)
-        logging.info(
-            f"Created {len(created)} ObjectValue records for {len(object_values_to_create)} objects"
-        )
-        logging.info(f"Marked {new_dupes.count()} ObjectValue records as duplicates")
-    else:
-        logging.info("No ObjectValue records to create")
+        .exclude(file_id__in={row.file_id for row in rows})
+        .update(is_dupe=True)
+    )
+    logging.info("Marked %d ObjectValue records as duplicates", marked)

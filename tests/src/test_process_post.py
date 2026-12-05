@@ -112,7 +112,7 @@ def stixify_reprocess_job(stixify_job):
 
 
 @pytest.mark.django_db
-def test_process_post_job(stixify_job, fake_stixifier_processor):
+def test_process_post_job(stixify_job, fake_stixifier_processor, caplog):
     file = stixify_job.file
 
     with (
@@ -121,7 +121,8 @@ def test_process_post_job(stixify_job, fake_stixifier_processor):
         patch.object(models.File, "create_embedding") as mock_create_embedding,
     ):
         mock_stixify_processor_cls.return_value = fake_stixifier_processor
-        process_post.si(stixify_job.id).delay()
+        with caplog.at_level("INFO"):
+            process_post.si(stixify_job.id).delay()
         stixify_job.refresh_from_db()
         file.refresh_from_db()
         assert stixify_job.state == models.JobState.COMPLETED
@@ -146,6 +147,9 @@ def test_process_post_job(stixify_job, fake_stixifier_processor):
             report_id=file.id,
         )
         mock_create_embedding.assert_called_once_with(include_non_incident=False)
+
+    for stage in ("queue", "file2txt", "txt2stix", "arango_upload", "embedding", "pdf_conversion"):
+        assert f"stage={stage} elapsed_seconds=" in caplog.text
 
 
 @pytest.mark.django_db
@@ -635,3 +639,85 @@ def test_resumed_batch_at_failure_limit_finishes(stixify_file):
     assert job.extra["progress"]["stopped_early"] is True
     assert job.extra["progress"]["stop_reason"] == "failure_limit_reached"
     assert job.extra["progress"]["unprocessed_items"] == 1
+
+
+@pytest.mark.django_db
+def test_object_values_published_after_upload_lock(
+    stixify_job, fake_stixifier_processor, mock_upload_lock,
+):
+    from stixify.web.values.values import process_uploaded_objects_hook
+
+    file = stixify_job.file
+    value = {
+        "_stixify_report_id": file.report_id,
+        "id": "ipv4-addr--11111111-1111-4111-8111-111111111111",
+        "type": "ipv4-addr",
+        "value": "192.0.2.1",
+    }
+
+    def upload():
+        process_uploaded_objects_hook(None, None, [value, value])
+        assert not file.object_values.exists()
+
+    fake_stixifier_processor.upload_to_arango.side_effect = upload
+    def release(*args):
+        assert not file.object_values.exists()
+
+    mock_upload_lock.return_value.__exit__.side_effect = release
+    file.profile.generate_pdf = False
+    file.profile.save(update_fields=["generate_pdf"])
+    with (
+        patch("stixify.worker.process_post.StixifyProcessor", return_value=fake_stixifier_processor),
+        patch.object(models.File, "create_embedding"),
+    ):
+        process_post(stixify_job.id)
+
+    stixify_job.refresh_from_db()
+    assert stixify_job.state == models.JobState.COMPLETED, stixify_job.error
+    assert file.object_values.get().stix_id == value["id"]
+
+
+@pytest.mark.django_db
+def test_object_value_replacement_promotes_surviving_duplicate(stixify_file):
+    from stixify.web.values.values import replace_object_values
+
+    other_file = models.File.objects.create(
+        file=stixify_file.file, profile=stixify_file.profile,
+        identity=stixify_file.identity, mode=stixify_file.mode,
+    )
+    metadata = {
+        "stix_id": "ipv4-addr--11111111-1111-4111-8111-111111111111",
+        "type": "ipv4-addr",
+        "values": {"value": "192.0.2.1"},
+    }
+    models.ObjectValue.objects.create(file=stixify_file, **metadata)
+    survivor = models.ObjectValue.objects.create(file=other_file, is_dupe=True, **metadata)
+
+    replace_object_values(stixify_file, {})
+
+    survivor.refresh_from_db()
+    assert not survivor.is_dupe
+
+
+@pytest.mark.django_db
+def test_object_value_replacement_rolls_back_on_insert_failure(stixify_file):
+    from stixify.web.values.values import replace_object_values
+
+    original = models.ObjectValue.objects.create(
+        file=stixify_file,
+        stix_id="ipv4-addr--11111111-1111-4111-8111-111111111111",
+        type="ipv4-addr",
+        values={"value": "192.0.2.1"},
+    )
+    replacement = {
+        "stix_id": "ipv4-addr--22222222-2222-4222-8222-222222222222",
+        "type": "ipv4-addr",
+        "values": {"value": "192.0.2.2"},
+    }
+    with (
+        patch("stixify.web.values.values.persist_object_values", side_effect=RuntimeError("insert failed")),
+        pytest.raises(RuntimeError, match="insert failed"),
+    ):
+        replace_object_values(stixify_file, {replacement["stix_id"]: replacement})
+
+    assert stixify_file.object_values.get().pk == original.pk
