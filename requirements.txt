@@ -146,7 +146,7 @@ file2txt==1.1.0
     # via
     #   -r requirements.in
     #   dogesec-commons
-filelock==4.2.1
+filelock==4.3.0
     # via
     #   huggingface-hub
     #   tldextract
@@ -325,6 +325,7 @@ llama-index-llms-openai-like==0.5.3
     # via
     #   llama-index-llms-deepseek
     #   llama-index-llms-openrouter
+    #   txt2stix
 llama-index-llms-openrouter==0.5.0
     # via
     #   -r requirements.in
