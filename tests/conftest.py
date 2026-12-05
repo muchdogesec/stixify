@@ -36,6 +36,35 @@ def pytest_sessionstart():
 
 
 @pytest.fixture
+def cleanup_report_graph(settings):
+    """Remove registered test reports from the graph before later fixtures query it."""
+    report_ids = set()
+    yield report_ids.add
+    if not report_ids:
+        return
+
+    graph = ArangoClient(hosts=settings.ARANGODB_HOST_URL).db(
+        settings.ARANGODB_DATABASE + "_database",
+        username=settings.ARANGODB_USERNAME,
+        password=settings.ARANGODB_PASSWORD,
+    )
+    for suffix in ("edge", "vertex"):
+        graph.aql.execute(
+            "FOR doc IN @@collection FILTER doc._stixify_report_id IN @report_ids "
+            "REMOVE doc IN @@collection",
+            bind_vars={
+                "@collection": f"{settings.ARANGODB_COLLECTION}_{suffix}_collection",
+                "report_ids": sorted(report_ids),
+            },
+        )
+    graph.aql.execute(
+        "FOR doc IN @@view SEARCH doc._stixify_report_id IN @report_ids "
+        "OPTIONS {waitForSync: true} LIMIT 1 RETURN doc._key",
+        bind_vars={"@view": settings.VIEW_NAME, "report_ids": sorted(report_ids)},
+    )
+
+
+@pytest.fixture
 def stixifier_profile():
     profile = Profile.objects.create(
         name="test-profile",

@@ -370,7 +370,8 @@ def test_process_post__creates_embedding(
 
 
 @pytest.mark.django_db
-def test_process_post_full(stixify_job):
+def test_process_post_full(stixify_job, cleanup_report_graph):
+    cleanup_report_graph(stixify_job.file.report_id)
     with patch("stixify.worker.process_post.pdf_converter.make_conversion") as mock_convert_pdf:
         mock_convert_pdf.side_effect = lambda input_path, output_path: output_path.write_bytes(b"%PDF-1.4")
         process_post.si(stixify_job.id).delay()

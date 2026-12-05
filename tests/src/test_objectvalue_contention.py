@@ -7,7 +7,6 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from arango import ArangoClient
 from django.core.files.base import ContentFile
 from django.db import close_old_connections, connection, transaction
 
@@ -19,7 +18,7 @@ pytestmark = pytest.mark.django_db(transaction=True)
 
 
 @pytest.fixture
-def benchmark_file(stixifier_profile, identity, settings):
+def benchmark_file(stixifier_profile, identity, cleanup_report_graph):
     stixifier_profile.extractions = ["pattern_ipv4_address_only"]
     stixifier_profile.generate_pdf = False
     stixifier_profile.save(update_fields=["extractions", "generate_pdf"])
@@ -30,29 +29,8 @@ def benchmark_file(stixifier_profile, identity, settings):
         identity=identity,
         profile=stixifier_profile,
     )
-    try:
-        yield file
-    finally:
-        # Django's transactional test flush cannot remove the ArangoDB fixtures.
-        graph = ArangoClient(hosts=settings.ARANGODB_HOST_URL).db(
-            settings.ARANGODB_DATABASE + "_database",
-            username=settings.ARANGODB_USERNAME,
-            password=settings.ARANGODB_PASSWORD,
-        )
-        for suffix in ("edge", "vertex"):
-            graph.aql.execute(
-                "FOR doc IN @@collection FILTER doc._stixify_report_id == @report_id "
-                "REMOVE doc IN @@collection",
-                bind_vars={
-                    "@collection": f"{settings.ARANGODB_COLLECTION}_{suffix}_collection",
-                    "report_id": file.report_id,
-                },
-            )
-        graph.aql.execute(
-            "FOR doc IN @@view SEARCH doc._stixify_report_id == @report_id "
-            "OPTIONS {waitForSync: true} LIMIT 1 RETURN doc._key",
-            bind_vars={"@view": settings.VIEW_NAME, "report_id": file.report_id},
-        )
+    cleanup_report_graph(file.report_id)
+    return file
 
 
 @pytest.mark.parametrize("contended", [False, True])
