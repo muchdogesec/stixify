@@ -1,38 +1,34 @@
 import logging
+from contextlib import contextmanager
+from time import monotonic
 
 from django.conf import settings
 from django.core.files.base import File as DjangoFile
 from django.db import transaction
+from django.utils import timezone
 from dogesec_commons.stixifier.models import Profile
 from dogesec_commons.stixifier.stixifier import ReportProperties, StixifyProcessor
 from txt2stix.utils import Txt2StixData
 
 from stixify.web import models
 from stixify.web.models import File, Job
+from stixify.web.values.values import collect_object_values, replace_object_values
 from stixify.worker import pdf_converter
 from stixify.worker.upload_lock import upload_lock
 
 
-def _object_value_backup(file_id):
-    return list(
-        models.ObjectValue.objects.filter(file_id=file_id).values(
-            "id",
-            "stix_id",
-            "type",
-            "knowledgebase",
-            "values",
-            "created",
-            "modified",
-            "is_dupe",
+@contextmanager
+def _time_stage(job_id, file_id, stage):
+    started = monotonic()
+    succeeded = False
+    try:
+        yield
+        succeeded = True
+    finally:
+        logging.info(
+            "Job %s file %s stage=%s elapsed_seconds=%.3f succeeded=%s",
+            job_id, file_id, stage, monotonic() - started, succeeded,
         )
-    )
-
-
-def _restore_object_values(file_id, backup):
-    models.ObjectValue.objects.filter(file_id=file_id).delete()
-    models.ObjectValue.objects.bulk_create(
-        [models.ObjectValue(file_id=file_id, **values) for values in backup]
-    )
 
 
 def _update_reprocess_progress(job, file_id, error=None):
@@ -64,14 +60,16 @@ def _process_file(processor, job, file):
         if not file.txt2stix_data:
             raise Exception("no existing extraction data to use for reprocess with skip_extraction=true")
         txt2stix_data = Txt2StixData.model_validate(file.txt2stix_data)
-        processor.txt2stix(txt2stix_data)
+        with _time_stage(job.id, file.id, "bundle_from_saved_extraction"):
+            processor.txt2stix(txt2stix_data)
     else:
-        logging.info(f"running file2txt on {processor.task_name}")
-        processor.file2txt()
-        logging.info(f"running txt2stix on {processor.task_name}")
-        processor.txt2stix()
+        with _time_stage(job.id, file.id, "file2txt"):
+            processor.file2txt()
+        with _time_stage(job.id, file.id, "txt2stix"):
+            processor.txt2stix()
 
-    processor.write_bundle(processor.bundler)
+    with _time_stage(job.id, file.id, "write_bundle"):
+        processor.write_bundle(processor.bundler)
 
 
 def process_post_impl(job_id, file_id=None, *args):
@@ -80,6 +78,11 @@ def process_post_impl(job_id, file_id=None, *args):
     job = Job.objects.get(id=job_id)
     if job.state in TERMINAL_STATES:
         return job_id
+    if job.type == models.JobType.IMPORT_FILE:
+        logging.info(
+            "Job %s file %s stage=queue elapsed_seconds=%.3f",
+            job.id, job.file_id, (timezone.now() - job.run_datetime).total_seconds(),
+        )
     detached_reprocess = (
         job.type == models.JobType.REPROCESS_FILES and file_id is not None
     )
@@ -98,7 +101,6 @@ def process_post_impl(job_id, file_id=None, *args):
         file = None
     else:
         file = job.file
-    object_values_backup = None
     try:
         if detached_reprocess:
             file = File.objects.get(pk=file_id)
@@ -109,13 +111,14 @@ def process_post_impl(job_id, file_id=None, *args):
             "profile_id"
         ):
             processing_profile = Profile.objects.get(pk=job.extra["profile_id"])
-        processor = StixifyProcessor(
-            file.process_file,
-            processing_profile,
-            job_id=job.id,
-            file2txt_mode=file.process_mode,
-            report_id=file.id,
-        )
+        with _time_stage(job.id, file.id, "load_input"):
+            processor = StixifyProcessor(
+                file.process_file,
+                processing_profile,
+                job_id=job.id,
+                file2txt_mode=file.process_mode,
+                report_id=file.id,
+            )
         external_refs = [
             dict(
                 source_name="stixify_profile_id",
@@ -150,49 +153,48 @@ def process_post_impl(job_id, file_id=None, *args):
 
         _process_file(processor, job, file)
 
-        if job.type == models.JobType.REPROCESS_FILES:
-            object_values_backup = _object_value_backup(file.id)
-        models.ObjectValue.objects.filter(file_id=file.id).delete()
-
-        with upload_lock(job.id):
-            logging.info(f"uploading {processor.task_name} to arangodb via stix2arango")
-            processor.upload_to_arango()
-
         with transaction.atomic():
-            new_profile_id = (job.extra or {}).get("profile_id")
-            if new_profile_id:
-                file.profile_id = new_profile_id
-                file.save(update_fields=["profile"])
-            file.set_txt2stix_data(processor.txt2stix_data)
-            file.create_embedding(include_non_incident=settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT)
+            # Serialize publications of the same file without holding the global
+            # Arango upload slot during PostgreSQL metadata or artifact writes.
+            File.objects.select_for_update().only("id").get(pk=file.id)
+            with _time_stage(job.id, file.id, "arango_upload_with_lock"):
+                with upload_lock(job.id), collect_object_values(file.id) as object_values:
+                    with _time_stage(job.id, file.id, "arango_upload"):
+                        processor.upload_to_arango()
 
-            if job.type == models.JobType.IMPORT_FILE:
-                file.markdown_file.save("markdown.md", processor.md_file.open(), save=True)
-                models.FileImage.objects.filter(report=file).delete()
+            with _time_stage(job.id, file.id, "persist_file"):
+                new_profile_id = (job.extra or {}).get("profile_id")
+                if new_profile_id:
+                    file.profile_id = new_profile_id
+                    file.save(update_fields=["profile"])
+                file.set_txt2stix_data(processor.txt2stix_data)
+                with _time_stage(job.id, file.id, "embedding"):
+                    file.create_embedding(include_non_incident=settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT)
 
-                for image in processor.md_images:
-                    models.FileImage.objects.create(
-                        report=file, file=DjangoFile(image, image.name), name=image.name
-                    )
-                if processing_profile.generate_pdf:
-                    converted_file_path = processor.tmpdir / "converted_pdf.pdf"
-                    pdf_converter.make_conversion(processor.filename, converted_file_path)
-                    file.pdf_file.save(
-                        converted_file_path.name, open(converted_file_path, mode="rb")
-                    )
-                file.save(update_fields=['markdown_file', 'pdf_file'])
+                if job.type == models.JobType.IMPORT_FILE:
+                    file.markdown_file.save("markdown.md", processor.md_file.open(), save=True)
+                    models.FileImage.objects.filter(report=file).delete()
+
+                    for image in processor.md_images:
+                        models.FileImage.objects.create(
+                            report=file, file=DjangoFile(image, image.name), name=image.name
+                        )
+                    if processing_profile.generate_pdf:
+                        converted_file_path = processor.tmpdir / "converted_pdf.pdf"
+                        with _time_stage(job.id, file.id, "pdf_conversion"):
+                            pdf_converter.make_conversion(processor.filename, converted_file_path)
+                        file.pdf_file.save(
+                            converted_file_path.name, open(converted_file_path, mode="rb")
+                        )
+                    file.save(update_fields=['markdown_file', 'pdf_file'])
+
+            with _time_stage(job.id, file.id, "object_values"):
+                replace_object_values(file, object_values)
     except Exception as e:
         error = str(e)
         job.error = "failed to process file"
         if error:
             job.error += f": {error}"
-        if object_values_backup is not None and file is not None:
-            try:
-                _restore_object_values(file.id, object_values_backup)
-            except Exception:
-                logging.exception(
-                    "failed to restore ObjectValue data for File %s", file.id
-                )
         if detached_reprocess:
             _update_reprocess_progress(job, file_id, job.error)
         logging.error(job.error)

@@ -41,15 +41,8 @@ def as_arango2stix_db(db_name):
 
 @contextlib.contextmanager
 def disconnect_s2a_signals():
-    from stix2arango.stix2arango import Stix2Arango
-    preupload_hooks = Stix2Arango._pre_upload_hooks
-    postupload_hooks = Stix2Arango._post_upload_hooks
-
-    Stix2Arango._pre_upload_hooks.clear()
-    Stix2Arango._post_upload_hooks.clear()
-    yield
-    Stix2Arango._pre_upload_hooks = preupload_hooks
-    Stix2Arango._post_upload_hooks = postupload_hooks
+    with patch.multiple(Stix2Arango, _pre_upload_hooks=[], _post_upload_hooks=[]):
+        yield
 
 @contextlib.contextmanager
 def make_s2a_uploads(

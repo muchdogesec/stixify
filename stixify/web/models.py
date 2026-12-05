@@ -358,6 +358,7 @@ class ObjectValue(models.Model):
     class Meta:
         unique_together = [('stix_id', 'file')]
         indexes = [
+            models.Index(fields=['stix_id'], name='stixify_ov_canonical_stix_idx', condition=models.Q(is_dupe=False)),
             models.Index(fields=['type', 'stix_id'], name='stixify_ov_type_stix_idx', condition=models.Q(is_dupe=False)),
             models.Index(fields=['created', 'knowledgebase'], name='stixify_ov_kbase_c_idx', condition=models.Q(is_dupe=False)),
             models.Index(fields=['modified', 'knowledgebase'], name='stixify_ov_kbase_m_idx', condition=models.Q(is_dupe=False)),

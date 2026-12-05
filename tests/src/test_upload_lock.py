@@ -148,6 +148,7 @@ def test_real_redis_contenders_cannot_overlap(real_redis):
 def test_real_redis_simultaneous_contenders_take_only_one_slot(real_redis):
     client, key = real_redis
     start = Barrier(3)
+    acquired = Event()
     rejected = Event()
     release = Event()
     owners = []
@@ -158,7 +159,8 @@ def test_real_redis_simultaneous_contenders_take_only_one_slot(real_redis):
             start.wait(2)
             with module.upload_lock(job_id, wait_timeout=0.1):
                 owners.append(job_id)
-                assert release.wait(2)
+                acquired.set()
+                assert release.wait(5)
         except TimeoutError:
             rejected.set()
         except BaseException as exc:
@@ -170,7 +172,9 @@ def test_real_redis_simultaneous_contenders_take_only_one_slot(real_redis):
         thread.start()
     try:
         start.wait(2)
+        assert acquired.wait(2), errors
         assert rejected.wait(2)
+        assert not errors
         assert len(owners) == 1
         assert client.get(key) is not None
     finally:
