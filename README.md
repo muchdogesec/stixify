@@ -43,8 +43,6 @@ git clone https://github.com/muchdogesec/stixify
 
 **IMPORTANT**: ArangoDB and Postgres must be running. These are not deployed in the compose file.
 
-If you are not sure what you are doing here, [follow the basic setup steps here](https://community.dogesec.com/t/best-way-to-create-databases-for-obstracts/153/2).
-
 ### Configuration options
 
 Stixify has various settings that are defined in an `.env` file.
@@ -98,10 +96,6 @@ Generally if you want to improve how Stixify performs functionality, you should 
 * [stix2arango](https://github.com/muchdogesec/stix2arango): manages the logic to insert the STIX objects into the database
 
 For anything else, then the Obstracts codebase is where you need to be :)
-
-## Support
-
-[Minimal support provided via the DOGESEC community](https://community.dogesec.com/).
 
 ## License
 
