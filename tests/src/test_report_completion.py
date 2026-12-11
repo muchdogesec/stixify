@@ -66,10 +66,17 @@ def test_disabled_and_non_report_jobs_do_not_schedule_notices(
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("scope", ["empty", "other_team", "matching_team"])
-def test_import_notice_is_scoped_to_allowlisted_identity(
+@pytest.mark.parametrize("scope,required_label,labels,expect_notice", [
+    ("empty", "", [], False),
+    ("other_team", "benchmark", ["benchmark"], False),
+    ("matching_team", "", [], True),
+    ("matching_team", "benchmark", [], False),
+    ("matching_team", "benchmark", ["benchmark-other"], False),
+    ("matching_team", "benchmark", ["unchanged", "benchmark"], True),
+])
+def test_import_notice_is_scoped_to_allowlisted_identity_and_label(
     configured_notice, settings, identity, stixifier_profile, monkeypatch,
-    django_capture_on_commit_callbacks, scope,
+    django_capture_on_commit_callbacks, scope, required_label, labels, expect_notice,
 ):
     scope_by_case = {
         "empty": set(),
@@ -77,7 +84,8 @@ def test_import_notice_is_scoped_to_allowlisted_identity(
         "matching_team": {identity.pk},
     }
     settings.CORE_REPORT_COMPLETION_IDENTITIES = scope_by_case[scope]
-    file = File.objects.create(identity=identity, profile=stixifier_profile)
+    settings.CORE_REPORT_COMPLETION_LABEL = required_label
+    file = File.objects.create(identity=identity, profile=stixifier_profile, labels=labels)
     job = Job.objects.create(file=file)
     schedule = Mock()
     monkeypatch.setattr(tasks, "schedule_hosted_completion", schedule)
@@ -86,7 +94,7 @@ def test_import_notice_is_scoped_to_allowlisted_identity(
         tasks.finish_job(job.pk)
 
     assert Job.objects.get(pk=job.pk).state == JobState.COMPLETED
-    if scope == "matching_team":
+    if expect_notice:
         schedule.assert_called_once_with(str(job.pk), f"report--{file.pk}")
     else:
         schedule.assert_not_called()
