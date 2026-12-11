@@ -75,10 +75,21 @@ jobs:
           subject-digest: ${{ needs.build-and-push-image.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
-      - name: Cleanup old GHCR image versions (keep 5 newest)
+      - name: Cleanup old untagged GHCR image versions (keep 5 newest)
         uses: actions/delete-package-versions@v5
         with:
           owner: ${{ github.repository_owner }}
           package-name: ${{ env.PACKAGE_NAME }}
           package-type: container
           min-versions-to-keep: 5
+          delete-only-untagged-versions: true
+      - name: Verify published production tag
+        env:
+          BUILT_IMAGE_DIGEST: ${{ needs.build-and-push-image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          published_digest="$(docker buildx imagetools inspect "$REGISTRY/$IMAGE_NAME:main" --format '{{.Manifest.Digest}}')"
+          if [[ "$published_digest" != "$BUILT_IMAGE_DIGEST" ]]; then
+            echo "::error::The published production tag does not match the attested image"
+            exit 1
+          fi
