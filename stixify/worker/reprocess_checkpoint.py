@@ -56,17 +56,20 @@ def load_checkpoint(file, job, fingerprint):
         markdown = saved["markdown"]
         if not isinstance(markdown, str):
             return None, None
-        raw_extraction = saved.get("extraction")
-        extraction = Txt2StixData.model_validate(raw_extraction) if raw_extraction is not None else None
-        return markdown, extraction
     except (ValueError, KeyError, TypeError):
         return None, None
+    raw_extraction = saved.get("extraction")
+    try:
+        extraction = Txt2StixData.model_validate(raw_extraction) if raw_extraction is not None else None
+    except ValueError:
+        extraction = None
+    return markdown, extraction
 
 
 def save_checkpoint(file, job, fingerprint, markdown, extraction=None):
     payload = json.dumps({
         "markdown": markdown,
-        "extraction": extraction.model_dump(mode="json", exclude_unset=True) if extraction is not None else None,
+        "extraction": extraction.model_dump(mode="json", exclude_unset=True, exclude_none=True) if extraction is not None else None,
     })
     if len(payload) > MAX_PAYLOAD_BYTES:
         return

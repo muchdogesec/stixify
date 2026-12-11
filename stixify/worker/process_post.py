@@ -57,10 +57,16 @@ def _update_reprocess_progress(job, file_id, error=None):
     )
 
 
+def _reprocess_skips_extraction(job):
+    value = (job.extra or {}).get("skip_extraction")
+    # Existing jobs stored DRF booleans as strings.
+    return value is True or value == "True"
+
+
 def _process_file(processor, job, file):
     profile = processor.profile
     fingerprint = None
-    skip_extraction = bool((job.extra or {}).get("skip_extraction"))
+    skip_extraction = _reprocess_skips_extraction(job)
     is_reprocess = job.type == models.JobType.REPROCESS_FILES
 
     if is_reprocess and skip_extraction:
@@ -146,7 +152,7 @@ def process_post_impl(job_id, file_id=None, *args):
         with _time_stage(job.id, file.id, "load_input"):
             reuse_extraction = (
                 job.type == models.JobType.REPROCESS_FILES
-                and bool((job.extra or {}).get("skip_extraction"))
+                and _reprocess_skips_extraction(job)
             )
             # The processor materializes its input in the constructor. A graph-only
             # replay consumes saved Markdown and extraction data instead.

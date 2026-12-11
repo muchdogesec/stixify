@@ -790,3 +790,20 @@ def test_reprocess_checkpoint_rejects_different_source_and_profile(stixify_file,
     profile.ai_settings_extractions = ["openai:gpt-6-luna"]
     different_profile = reprocess_checkpoint.checkpoint_fingerprint(processor)
     assert reprocess_checkpoint.load_checkpoint(stixify_file, job, different_profile) == (None, None)
+
+
+@pytest.mark.django_db
+def test_checkpoint_round_trip_omits_null_model_fields(stixify_job):
+    from stixify.worker import reprocess_checkpoint
+
+    extraction = Txt2StixData.model_construct(relationships=None, attack_flow=None)
+    fingerprint = "a" * 64
+    reprocess_checkpoint.save_checkpoint(
+        stixify_job.file, stixify_job, fingerprint, "Processed text", extraction,
+    )
+
+    markdown, restored = reprocess_checkpoint.load_checkpoint(
+        stixify_job.file, stixify_job, fingerprint,
+    )
+    assert markdown == "Processed text"
+    assert isinstance(restored, Txt2StixData)
