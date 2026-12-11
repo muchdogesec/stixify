@@ -1,9 +1,11 @@
+import logging
 from pathlib import Path
 import os
 import shutil
 import signal
 import subprocess
 from tempfile import TemporaryDirectory
+from time import monotonic
 import sys
 from celery.exceptions import SoftTimeLimitExceeded
 from mistune import markdown
@@ -19,32 +21,45 @@ LIBREOFFICE_TIMEOUT_SECONDS = 120
 
 
 def convert_with_libreoffice(input_file: Path, output_file: Path):
-    with TemporaryDirectory(prefix="stixify-libreoffice-") as profile:
-        command = [
-            "libreoffice",
-            f"-env:UserInstallation={Path(profile).as_uri()}",
-            "--headless",
-            "--convert-to",
-            "pdf",
-            "--outdir",
-            str(output_file.parent),
-            str(input_file),
-        ]
-        with subprocess.Popen(command, start_new_session=True) as process:
-            try:
-                return_code = process.wait(timeout=LIBREOFFICE_TIMEOUT_SECONDS)
-            except BaseException:
+    deadline = monotonic() + LIBREOFFICE_TIMEOUT_SECONDS
+    for attempt in range(2):
+        with TemporaryDirectory(prefix=".stixify-preview-", dir=output_file.parent) as workspace:
+            workspace = Path(workspace).resolve()
+            command = [
+                "libreoffice",
+                f"-env:UserInstallation={(workspace / 'profile').as_uri()}",
+                "--headless",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                str(workspace),
+                str(input_file),
+            ]
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, LIBREOFFICE_TIMEOUT_SECONDS)
+            with subprocess.Popen(command, start_new_session=True) as process:
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                raise
+                    return_code = process.wait(timeout=remaining)
+                except BaseException:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    raise
             if return_code:
+                if attempt == 0:
+                    logging.warning("LibreOffice exited with status %s; retrying the PDF preview once", return_code)
+                    continue
                 raise subprocess.CalledProcessError(return_code, command)
-    # LibreOffice writes to <same-name>.pdf in same dir
-    converted_file = output_file.parent / (input_file.stem + ".pdf")
-    if converted_file != output_file:
-        converted_file.rename(output_file)
+
+            # A failed attempt cannot leave a PDF for the next attempt to publish.
+            converted_file = workspace / (input_file.stem + ".pdf")
+            if not converted_file.is_file() or converted_file.stat().st_size == 0:
+                raise ConversionError("LibreOffice did not produce a PDF preview")
+            converted_file.replace(output_file)
+            return
+
 
 def read_csv(input_file: Path) -> str:
     """
