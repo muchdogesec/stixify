@@ -210,23 +210,42 @@ def process_post_impl(job_id, file_id=None, *args):
 
         checkpoint_fingerprint = _process_file(processor, job, file)
 
+        def persist_metadata():
+            new_profile_id = (job.extra or {}).get("profile_id")
+            if new_profile_id:
+                file.profile_id = new_profile_id
+                file.save(update_fields=["profile"])
+            file.set_txt2stix_data(processor.txt2stix_data)
+            with _time_stage(job.id, file.id, "embedding"):
+                file.create_embedding(include_non_incident=settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT)
+
         with transaction.atomic():
             # Serialize publications of the same file without holding the global
             # Arango upload slot during PostgreSQL metadata or artifact writes.
             File.objects.select_for_update().only("id").get(pk=file.id)
+            if detached_reprocess:
+                with _time_stage(job.id, file.id, "persist_file"):
+                    persist_metadata()
+                if checkpoint_fingerprint is not None:
+                    models.ReprocessCheckpoint.objects.filter(
+                        file=file, job=job, fingerprint=checkpoint_fingerprint,
+                    ).delete()
+
             with _time_stage(job.id, file.id, "arango_upload_with_lock"):
                 with upload_lock(job.id), collect_object_values(file.id) as object_values:
                     with _time_stage(job.id, file.id, "arango_upload"):
-                        processor.upload_to_arango()
+                        if detached_reprocess:
+                            def finalize_index(_service):
+                                with _time_stage(job.id, file.id, "object_values"):
+                                    replace_object_values(file, object_values)
+
+                            processor.upload_to_arango(after_upload=finalize_index)
+                        else:
+                            processor.upload_to_arango()
 
             with _time_stage(job.id, file.id, "persist_file"):
-                new_profile_id = (job.extra or {}).get("profile_id")
-                if new_profile_id:
-                    file.profile_id = new_profile_id
-                    file.save(update_fields=["profile"])
-                file.set_txt2stix_data(processor.txt2stix_data)
-                with _time_stage(job.id, file.id, "embedding"):
-                    file.create_embedding(include_non_incident=settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT)
+                if not detached_reprocess:
+                    persist_metadata()
 
                 if job.type == models.JobType.IMPORT_FILE:
                     file.markdown_file.save("markdown.md", processor.md_file.open(), save=True)
@@ -245,12 +264,13 @@ def process_post_impl(job_id, file_id=None, *args):
                         )
                     file.save(update_fields=['markdown_file', 'pdf_file'])
 
-            with _time_stage(job.id, file.id, "object_values"):
-                replace_object_values(file, object_values)
-            if checkpoint_fingerprint is not None:
-                models.ReprocessCheckpoint.objects.filter(
-                    file=file, job=job, fingerprint=checkpoint_fingerprint,
-                ).delete()
+            if not detached_reprocess:
+                with _time_stage(job.id, file.id, "object_values"):
+                    replace_object_values(file, object_values)
+                if checkpoint_fingerprint is not None:
+                    models.ReprocessCheckpoint.objects.filter(
+                        file=file, job=job, fingerprint=checkpoint_fingerprint,
+                    ).delete()
     except Exception as e:
         error = str(e)
         job.error = "failed to process file"
