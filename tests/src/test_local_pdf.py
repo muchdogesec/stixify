@@ -370,3 +370,32 @@ def test_enabling_pdf_pilot_invalidates_legacy_conversion_checkpoint(stixify_fil
     local_convert.assert_called_once()
     processor.file2txt.assert_not_called()
     assert reprocess_checkpoint.load_checkpoint(stixify_file, retry, new_fingerprint)[0] == "Local conversion"
+
+
+
+@pytest.mark.parametrize("status", [402, 500])
+def test_fast_pdf_classifies_only_billing_limit(tmp_path, monkeypatch, status):
+    from unittest.mock import Mock
+
+    import requests
+    from pypdf import PdfWriter
+    from stixify.worker import local_pdf
+    from stixify.worker.pdf_fallback_budget import PDFProviderBillingLimit
+
+    source = tmp_path / "valid.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(72, 72)
+    writer.write(source)
+    monkeypatch.setattr(local_pdf, "local_pages", lambda *_: [None])
+    processor = Mock(filename=source)
+    response = requests.Response()
+    response.status_code = status
+    paid = Mock()
+    paid.convert.side_effect = requests.HTTPError("raw provider error", response=response)
+    monkeypatch.setattr(local_pdf, "FastPDFParser", lambda *args, **kwargs: paid)
+
+    error_type = PDFProviderBillingLimit if status == 402 else local_pdf.MarkerAPIError
+    with pytest.raises(error_type) as failure:
+        local_pdf.convert_opted_in_pdf(processor, uuid4(), uuid4(), None)
+    assert "raw provider error" not in str(failure.value)
+    paid.convert.assert_called_once()
