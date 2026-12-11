@@ -1,4 +1,5 @@
 from datetime import timedelta
+import os
 
 from celery import Celery
 
@@ -16,3 +17,11 @@ app.conf.beat_schedule = {
         "schedule": timedelta(hours=1),
     },
 }
+
+
+if int(os.getenv("REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS", "0")) > 0:
+    app.conf.beat_schedule["expire_pending_report_imports"] = {
+        "task": "stixify.worker.tasks.expire_pending_report_imports",
+        "schedule": timedelta(minutes=1),
+        "options": {"expires": 60},
+    }
