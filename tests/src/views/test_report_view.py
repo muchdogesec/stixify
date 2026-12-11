@@ -147,11 +147,18 @@ def test_update_report_updates_name_labels_and_sources(client, api_schema, modif
         ],
     }
 
+    def wait_for_report_name(name):
+        deadline = time.monotonic() + 6
+        while True:
+            response = client.get(f"/api/v1/reports/{report_id}/")
+            assert response.status_code == 200, response.content
+            if response.data["name"] == name or time.monotonic() >= deadline:
+                return response
+            time.sleep(0.1)
+
     try:
         assert ReportView.update_report(report_id, payload, modified=modified_time) is True
-        time.sleep(1) # wait for it to update view
-
-        resp = client.get(f"/api/v1/reports/{report_id}/")
+        resp = wait_for_report_name(payload["name"])
         assert resp.status_code == 200, resp.content
         assert resp.data["name"] == payload["name"]
         assert resp.data["created"] == original_resp.data["created"], "Report created timestamp should not change"
@@ -174,8 +181,9 @@ def test_update_report_updates_name_labels_and_sources(client, api_schema, modif
             Transport.get_st_response(resp)
         )
     finally:
-        ReportView.update_report(report_id, original_payload)
-        time.sleep(1)  # wait for it to update view before other tests run
+        assert ReportView.update_report(report_id, original_payload) is True
+        restored = wait_for_report_name(original_payload["name"])
+        assert restored.data["name"] == original_payload["name"]
 
 @pytest.mark.parametrize(
     "report_id,expected_ids",
