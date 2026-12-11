@@ -136,13 +136,13 @@ djangorestframework==3.18.2
     #   drf-spectacular
 docstring-parser==0.17.0
     # via anthropic
-dogesec-commons[stixifier]==1.5.3
+dogesec-commons[stixifier]==1.5.8
     # via -r requirements.in
 drf-spectacular==0.29.0
     # via
     #   -r requirements.in
     #   dogesec-commons
-file2txt==1.1.0
+file2txt==1.1.1
     # via
     #   -r requirements.in
     #   dogesec-commons
@@ -573,7 +573,7 @@ stix2-patterns==2.1.2
     #   stix2-validator
 stix2-validator==3.2.0
     # via txt2stix
-stix2arango==2.0.2
+stix2arango==2.0.3
     # via
     #   -r requirements.in
     #   dogesec-commons
@@ -608,7 +608,7 @@ tqdm==4.67.3
     #   transformers
 transformers==4.57.6
     # via llama-index-llms-openai-like
-txt2stix[llms]==1.8.8
+txt2stix[llms]==1.8.19
     # via
     #   -r requirements.in
     #   dogesec-commons
