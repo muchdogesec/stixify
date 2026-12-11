@@ -10,9 +10,11 @@ from stixify.web import models
 from celery import Task, chain, shared_task, signals
 from celery.exceptions import TimeLimitExceeded, WorkerLostError
 from celery.worker.request import Request
+from kombu.exceptions import OperationalError
 from stixify.web.values.statistics import build_data_and_add_to_cache
 
 from stixify.worker import helpers
+from stixify.worker.report_completion import schedule_hosted_completion
 
 
 POLL_INTERVAL = 1
@@ -24,7 +26,7 @@ TERMINAL_STATES = (
 QUEUE_TIMEOUT_ERROR = "Report processing did not start before its queue deadline. Submit the report again to retry."
 
 
-def finish_job(job_id, error=None, *, pending_only=False):
+def finish_job(job_id, error=None, *, failure=None, pending_only=False):
     """Persist completion before attempting cleanup of external resources."""
     with transaction.atomic():
         job = Job.objects.select_for_update().get(pk=job_id)
@@ -34,6 +36,9 @@ def finish_job(job_id, error=None, *, pending_only=False):
             return
         if error:
             job.error = job.error or error
+        if failure:
+            job.extra = job.extra or {}
+            job.extra.setdefault("failure", failure)
         if job.type == models.JobType.REPROCESS_FILES and (job.extra or {}).get("progress"):
             progress = job.extra["progress"]
             progress["current_file_id"] = None
@@ -52,6 +57,27 @@ def finish_job(job_id, error=None, *, pending_only=False):
         job.state = models.JobState.FAILED if job.error else models.JobState.COMPLETED
         job.completion_time = timezone.now()
         job.save(update_fields=["state", "error", "extra", "completion_time"])
+        if (
+            job.type in (models.JobType.IMPORT_FILE, models.JobType.REPROCESS_FILES)
+            and settings.CORE_REPORT_COMPLETION_BASE_URL
+            and settings.CORE_REPORT_COMPLETION_TOKEN
+            and settings.CORE_REPORT_COMPLETION_IDENTITIES
+        ):
+            file_id = job.file_id
+            if job.type == models.JobType.REPROCESS_FILES and file_id is None:
+                files = (job.extra or {}).get("file_ids", [])
+                if len(files) == 1:
+                    file_id = files[0]
+            eligible_files = models.File.objects.filter(
+                pk=file_id, identity_id__in=settings.CORE_REPORT_COMPLETION_IDENTITIES,
+            )
+            if settings.CORE_REPORT_COMPLETION_LABEL:
+                eligible_files = eligible_files.filter(labels__contains=[settings.CORE_REPORT_COMPLETION_LABEL])
+            if file_id and eligible_files.exists():
+                visible_report = f"report--{file_id}" if job.state == models.JobState.COMPLETED else None
+                transaction.on_commit(
+                    lambda: schedule_hosted_completion(str(job.pk), visible_report), robust=True,
+                )
 
     if job.state == models.JobState.FAILED and job.type == models.JobType.IMPORT_FILE:
         try:
@@ -63,15 +89,29 @@ def finish_job(job_id, error=None, *, pending_only=False):
 
 
 def record_task_failure(args, kwargs, exception):
+    from stixify.worker.process_post import ReportStageTimeout
+
     job_id = args[0] if args else (kwargs or {}).get("job_id")
     if job_id is None:
         return
     try:
         if isinstance(exception, TimeLimitExceeded):
             detail = f" ({exception.args[0]} seconds)" if exception.args else ""
-            finish_job(job_id, f"Report processing exceeded the worker deadline{detail}. You can retry the report.")
+            error = f"Report processing exceeded the worker deadline{detail}. You can retry the report."
+            failure = {"code": "worker_deadline_exceeded"}
+        elif isinstance(exception, ReportStageTimeout):
+            error = str(exception)
+            failure = {"code": "stage_deadline_exceeded", "stage": exception.stage}
+        elif isinstance(exception, WorkerLostError):
+            error = "The worker stopped before the report finished. You can retry the report."
+            failure = {"code": "worker_lost"}
+        elif isinstance(exception, OperationalError):
+            error = "The job queue was unavailable. You can retry the report."
+            failure = {"code": "job_queue_unavailable"}
         else:
-            finish_job(job_id, f"task failed: {str(exception) or type(exception).__name__}")
+            error = f"task failed: {str(exception) or type(exception).__name__}"
+            failure = {"code": "task_failed"}
+        finish_job(job_id, error, failure=failure)
     except Job.DoesNotExist:
         logging.warning("Job %s no longer exists", job_id)
     except Exception:
@@ -208,10 +248,17 @@ def _report_import_queue_cutoff(now):
     return now - timedelta(seconds=seconds) if seconds else None
 
 
+def _expire_pending_import(job_id):
+    finish_job(
+        job_id, QUEUE_TIMEOUT_ERROR,
+        failure={"code": "queue_deadline_exceeded"}, pending_only=True,
+    )
+
+
 def claim_report_import(job, worker_started):
     cutoff = _report_import_queue_cutoff(worker_started)
     if cutoff is not None and job.run_datetime <= cutoff:
-        finish_job(job.pk, QUEUE_TIMEOUT_ERROR, pending_only=True)
+        _expire_pending_import(job.pk)
         return False
     extra = dict(job.extra or {})
     extra.setdefault("worker_started_at", worker_started.isoformat())
@@ -234,6 +281,6 @@ def expire_pending_report_imports():
     ).order_by("run_datetime").values_list("pk", flat=True)[:100]
     for job_id in list(expired):
         try:
-            finish_job(job_id, QUEUE_TIMEOUT_ERROR, pending_only=True)
+            _expire_pending_import(job_id)
         except Job.DoesNotExist:
             continue

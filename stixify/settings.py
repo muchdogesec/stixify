@@ -294,3 +294,12 @@ REPROCESS_STAGE_CHECKPOINTS = os.getenv("REPROCESS_STAGE_CHECKPOINTS", "false").
 REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS = int(os.getenv("REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS", "0"))
 if REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS < 0:
     raise ValueError("Report import queue deadline must be nonnegative")
+
+CORE_REPORT_COMPLETION_BASE_URL = os.getenv("CORE_REPORT_COMPLETION_BASE_URL", "").rstrip("/")
+CORE_REPORT_COMPLETION_TOKEN = os.getenv("CORE_REPORT_COMPLETION_TOKEN", "")
+CORE_REPORT_COMPLETION_LABEL = os.getenv("CORE_REPORT_COMPLETION_LABEL", "").strip()
+CORE_REPORT_COMPLETION_IDENTITIES = frozenset(
+    identity.strip()
+    for identity in os.getenv("CORE_REPORT_COMPLETION_IDENTITIES", "").split(",")
+    if identity.strip()
+)
