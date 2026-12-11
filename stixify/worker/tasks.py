@@ -156,6 +156,9 @@ def new_task(job: Job):
         task = chain(*steps)
     else:
         task = process_post.si(job.id)
+        if job.type == models.JobType.IMPORT_FILE and settings.REPORT_IMPORT_TASK_TIMEOUT_SECONDS:
+            limit = settings.REPORT_IMPORT_TASK_TIMEOUT_SECONDS
+            task.set(soft_time_limit=limit, time_limit=limit + settings.REPORT_TASK_TIMEOUT_GRACE_SECONDS)
     try:
         task.apply_async(
             countdown=POLL_INTERVAL, root_id=str(job.id), task_id=str(job.id),

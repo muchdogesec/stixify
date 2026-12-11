@@ -44,6 +44,23 @@ def test_new_task(stixify_job):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(("job_type", "expected"), [
+    (models.JobType.IMPORT_FILE, {"soft_time_limit": 1800, "time_limit": 1830}),
+    (models.JobType.REPROCESS_FILES, {}),
+])
+def test_new_upload_deadline_is_independent_of_reprocessing(stixify_job, settings, job_type, expected):
+    from celery.canvas import Signature
+
+    settings.REPORT_IMPORT_TASK_TIMEOUT_SECONDS = 1800
+    settings.REPORT_TASK_TIMEOUT_GRACE_SECONDS = 30
+    stixify_job.type = job_type
+    with patch.object(Signature, "apply_async", autospec=True) as apply:
+        new_task(stixify_job)
+    apply.assert_called_once()
+    assert apply.call_args.args[0].options == expected
+
+
+@pytest.mark.django_db
 def test_new_task_detached_reprocesses_each_file(stixify_file):
     file_ids = [str(stixify_file.id), str(stixify_file.id)]
     job = models.Job.objects.create(
