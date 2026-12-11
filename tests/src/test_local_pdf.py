@@ -53,6 +53,24 @@ def test_fallback_reconciles_verified_page_count(settings):
     assert PDFConversionBudgetDay.objects.get().reserved_pages == 5
 
 
+@pytest.mark.django_db
+def test_fallback_counts_reported_overage_against_subsequent_requests(settings):
+    settings.LOCAL_PDF_FALLBACK_PAGES_PER_JOB = 5
+    settings.LOCAL_PDF_FALLBACK_PAGES_PER_DAY = 5
+    job, file_id = Job.objects.create(), uuid4()
+    reserve_pdf_fallback(job.id, file_id, 2)
+
+    reconcile_pdf_fallback(job.id, file_id, 6)
+    reconcile_pdf_fallback(job.id, file_id, 6)
+
+    assert PDFConversionBudgetDay.objects.get().reserved_pages == 6
+    assert PDFConversionReservation.objects.get().pages == 6
+    with pytest.raises(PDFConversionBudgetExceeded, match="job page limit"):
+        reserve_pdf_fallback(job.id, uuid4(), 1)
+    with pytest.raises(PDFConversionBudgetExceeded, match="today's page limit"):
+        reserve_pdf_fallback(Job.objects.create().id, uuid4(), 1)
+
+
 @pytest.mark.django_db(transaction=True)
 def test_concurrent_workers_cannot_exceed_daily_page_limit(settings):
     settings.LOCAL_PDF_FALLBACK_PAGES_PER_JOB = 5
@@ -116,22 +134,35 @@ def test_partial_paid_conversion_requires_matching_source_page_numbers():
         _split_fast_pages("Unmarked paid output", [4], 7)
 
 
-def test_partial_fast_conversion_preserves_local_pages(tmp_path, monkeypatch):
+def test_partial_fast_conversion_only_submits_flagged_pages(tmp_path, monkeypatch):
     from unittest.mock import MagicMock, Mock
 
+    from pypdf import PdfReader, PdfWriter
     from stixify.worker import local_pdf
 
     file_path = tmp_path / "fixture.pdf"
-    file_path.write_bytes(b"%PDF-1.4")
+    document = PdfWriter()
+    for width in (100, 200, 300, 400):
+        document.add_blank_page(width, 100)
+    document.write(file_path)
     monkeypatch.setenv("MARKER_API_KEY", "fixture")
     network = MagicMock()
     api = network.__enter__.return_value
-    api.post.return_value.json.return_value = {
-        "status": "complete",
-        "success": True,
-        "page_count": 1,
-        "markdown": "{1}" + "-" * 48 + "\n\nScanned page",
-    }
+
+    def respond(_url, *, files, data, **_options):
+        submitted = PdfReader(files["file"][1])
+        assert [int(page.mediabox.width) for page in submitted.pages] == [200, 400]
+        assert "page_range" not in data
+        response = Mock()
+        response.json.return_value = {
+            "status": "complete",
+            "success": True,
+            "page_count": 2,
+            "markdown": "{0}" + "-" * 48 + "\nScanned second\n{1}" + "-" * 48 + "\nScanned fourth",
+        }
+        return response
+
+    api.post.side_effect = respond
     reserve = Mock()
     reconcile = Mock()
     monkeypatch.setattr(local_pdf.requests, "Session", Mock(return_value=network))
@@ -139,13 +170,12 @@ def test_partial_fast_conversion_preserves_local_pages(tmp_path, monkeypatch):
     monkeypatch.setattr(local_pdf, "reconcile_pdf_fallback", reconcile)
     job_id, file_id = uuid4(), uuid4()
     parser = local_pdf.FastPDFParser(
-        file_path, "pdf", False, None, local=["First", None, "Last"], job_id=job_id, file_id=file_id,
+        file_path, "pdf", False, None, local=["First", None, "Third", None], job_id=job_id, file_id=file_id,
     )
 
-    assert parser.extract_text() == ["First", "Scanned page", "Last"]
-    assert api.post.call_args.kwargs["data"]["page_range"] == "1"
-    reserve.assert_called_once_with(job_id, file_id, 1)
-    reconcile.assert_called_once_with(job_id, file_id, 1)
+    assert parser.extract_text() == ["First", "Scanned second", "Third", "Scanned fourth"]
+    reserve.assert_called_once_with(job_id, file_id, 2)
+    reconcile.assert_called_once_with(job_id, file_id, 2)
 
 
 def test_large_document_keeps_source_page_positions_on_chunk_failure(tmp_path, monkeypatch):

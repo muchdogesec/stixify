@@ -1,9 +1,10 @@
 """Opt-in PDF conversion. Legacy processors remain the default for other profiles."""
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 import logging
 import re
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
@@ -18,6 +19,7 @@ from .pdf_fallback_budget import reconcile_pdf_fallback, reserve_pdf_fallback
 DATALAB_CONVERT = "https://www.datalab.to/api/v1/convert"
 MAX_LOCAL_BYTES = 16 * 1024 * 1024
 LOCAL_CHUNK_PAGES = 48
+PDF_SUBSET_EXCLUDED_KEYS = ("/Annots", "/B", "/StructParents")
 MAX_LOCAL_PAGES = 600
 MAX_LOCAL_SECONDS = 60
 DATALAB_PAGE = re.compile(r"^\{(\d+)\}-{16,}[ \t]*$", re.MULTILINE)
@@ -130,7 +132,7 @@ def local_pages(path, reference_pages):
             try:
                 writer = PdfWriter()
                 for page in source_pages:
-                    writer.add_page(page, excluded_keys=("/Annots", "/B", "/StructParents"))
+                    writer.add_page(page, excluded_keys=PDF_SUBSET_EXCLUDED_KEYS)
                 writer.write(chunk_path)
                 converted = _convert_local_chunk(chunk_path, source_pages, remaining)
             except (ValueError, OSError, RuntimeError, PdfReadError) as exc:
@@ -169,14 +171,26 @@ class FastPDFParser(MarkerPdfFileParser):
     def extract_text(self):
         headers = {"X-Api-Key": self.api_key}
         deadline = monotonic() + 180
-        with self.file_path.open("rb") as source, requests.Session() as session:
+        from pypdf import PdfReader, PdfWriter
+
+        with ExitStack() as stack:
+            source = stack.enter_context(self.file_path.open("rb"))
+            if len(self.page_indices) < len(self.local):
+                # Restrict the actual upload to the pages covered by the reservation.
+                reader = PdfReader(source)
+                writer = PdfWriter()
+                for index in self.page_indices:
+                    writer.add_page(reader.pages[index], excluded_keys=PDF_SUBSET_EXCLUDED_KEYS)
+                source = stack.enter_context(TemporaryFile())
+                writer.write(source)
+                source.seek(0)
+            session = stack.enter_context(requests.Session())
             reserve_pdf_fallback(self.job_id, self.file_id, len(self.page_indices))
             response = session.post(
                 DATALAB_CONVERT, headers=headers, timeout=(10, 45), allow_redirects=False,
                 files={"file": (self.file_path.name, source, "application/pdf")},
                 data={"mode": "fast", "output_format": "markdown", "paginate": "true",
-                      "page_range": ",".join(map(str, self.page_indices)), "keep_pageheader_in_output": "true",
-                      "keep_pagefooter_in_output": "true"},
+                      "keep_pageheader_in_output": "true", "keep_pagefooter_in_output": "true"},
             )
             response.raise_for_status()
             payload = response.json()
@@ -211,7 +225,8 @@ class FastPDFParser(MarkerPdfFileParser):
         markdown = payload.get("markdown")
         if payload.get("success") is False or not isinstance(markdown, str) or not markdown.strip():
             raise MarkerAPIError("Datalab Fast did not produce readable Markdown")
-        pages = _split_fast_pages(markdown, self.page_indices, len(self.local))
+        submitted_page_count = len(self.page_indices)
+        pages = _split_fast_pages(markdown, list(range(submitted_page_count)), submitted_page_count)
         self.parse_images(payload.get("images") or {})
         merged = list(self.local)
         for index, page in zip(self.page_indices, pages):

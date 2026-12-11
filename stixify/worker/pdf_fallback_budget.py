@@ -45,10 +45,12 @@ def reconcile_pdf_fallback(job_id, file_id, billed_pages):
         return
     Job.objects.select_for_update().only("id").get(pk=job_id)
     reservation = PDFConversionReservation.objects.get(job_id=job_id, file_id=file_id)
-    if billed_pages >= reservation.pages:
+    if billed_pages == reservation.pages:
         return
     day = PDFConversionBudgetDay.objects.select_for_update().get(pk=reservation.day_id)
-    day.reserved_pages -= reservation.pages - billed_pages
+    # A provider overage is already incurred. Include it in the ledger so it
+    # reduces the remaining budget and can stop later submissions.
+    day.reserved_pages += billed_pages - reservation.pages
     day.save(update_fields=["reserved_pages"])
     reservation.pages = billed_pages
     reservation.save(update_fields=["pages"])
