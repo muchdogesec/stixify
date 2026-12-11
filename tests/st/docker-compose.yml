@@ -1,7 +1,7 @@
 
 services:
   redis:
-    image: public.ecr.aws/docker/library/redis:alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    image: mirror.gcr.io/library/redis:alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     ports:
       - "16379:6379"
     healthcheck:
@@ -10,7 +10,7 @@ services:
       retries: 5
       timeout: 5s
   arangodb:
-    image: public.ecr.aws/docker/library/arangodb:3.12.12@sha256:ae1ce5af4783e008d359daaa963559aa4e32a5bd9ea54e2304f5b3adbc88c4aa
+    image: mirror.gcr.io/library/arangodb:3.12.12@sha256:ae1ce5af4783e008d359daaa963559aa4e32a5bd9ea54e2304f5b3adbc88c4aa
     environment:
       ARANGO_ROOT_PASSWORD: ${ARANGODB_PASSWORD}
     ports:
