@@ -286,6 +286,8 @@ REPROCESS_MAX_FAILED_PROCESSES = int(os.getenv("REPROCESS_MAX_FAILED_PROCESSES",
 LOCAL_PDF_PROFILE_IDS = frozenset(
     value.strip() for value in os.getenv("LOCAL_PDF_PROFILE_IDS", "").split(",") if value.strip()
 )
+LOCAL_PDF_PILOT_IDENTITY = os.getenv("LOCAL_PDF_PILOT_IDENTITY", "").strip()
+LOCAL_PDF_PILOT_LABEL = os.getenv("LOCAL_PDF_PILOT_LABEL", "").strip()
 LOCAL_PDF_FALLBACK_PAGES_PER_DAY = int(os.getenv("LOCAL_PDF_FALLBACK_PAGES_PER_DAY", "0"))
 LOCAL_PDF_FALLBACK_PAGES_PER_JOB = int(os.getenv("LOCAL_PDF_FALLBACK_PAGES_PER_JOB", "0"))
 

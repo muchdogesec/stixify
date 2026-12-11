@@ -266,12 +266,20 @@ def test_large_document_keeps_source_page_positions_on_chunk_failure(tmp_path, m
     ]
 
 
-@pytest.mark.parametrize("mode,opt_in,use_local", [
-    ("pdf", True, True),
-    ("pdf", False, False),
-    ("mhtml-pdf", True, False),
+@pytest.mark.parametrize("mode,opt_in,pilot_identity,pilot_label,use_local", [
+    ("pdf", True, "", "", True),
+    ("pdf", False, "", "", False),
+    ("mhtml-pdf", True, "", "", False),
+    ("pdf", True, "test-identity", "pdf-pilot", True),
+    ("pdf", False, "test-identity", "pdf-pilot", False),
+    ("pdf", True, "other-identity", "pdf-pilot", False),
+    ("pdf", True, "test-identity", "pdf-pilo", False),
+    ("pdf", True, "test-identity", "", False),
+    ("pdf", True, "", "pdf-pilot", False),
 ])
-def test_pdf_dispatch_requires_profile_opt_in(settings, monkeypatch, mode, opt_in, use_local):
+def test_pdf_dispatch_requires_profile_opt_in(
+    settings, monkeypatch, mode, opt_in, pilot_identity, pilot_label, use_local,
+):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -280,9 +288,11 @@ def test_pdf_dispatch_requires_profile_opt_in(settings, monkeypatch, mode, opt_i
 
     profile_id = uuid4()
     settings.LOCAL_PDF_PROFILE_IDS = {str(profile_id)} if opt_in else set()
+    settings.LOCAL_PDF_PILOT_IDENTITY = pilot_identity
+    settings.LOCAL_PDF_PILOT_LABEL = pilot_label
     processor = Mock(profile=SimpleNamespace(id=profile_id))
     job = SimpleNamespace(id=uuid4(), type=JobType.IMPORT_FILE, extra={})
-    file = SimpleNamespace(id=uuid4(), mode=mode)
+    file = SimpleNamespace(id=uuid4(), mode=mode, identity_id="test-identity", labels=["pdf-pilot"])
     local = Mock(return_value="kreuzberg-4.10.4")
     monkeypatch.setattr(local_pdf, "convert_opted_in_pdf", local)
 

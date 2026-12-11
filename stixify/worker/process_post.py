@@ -78,6 +78,16 @@ def _reprocess_checkpoints_enabled(file):
     return bool(identity and label and file.identity_id == identity and label in file.labels)
 
 
+def _use_local_pdf(file, profile):
+    if file.mode != "pdf" or str(profile.id) not in settings.LOCAL_PDF_PROFILE_IDS:
+        return False
+    identity = settings.LOCAL_PDF_PILOT_IDENTITY
+    label = settings.LOCAL_PDF_PILOT_LABEL
+    if not identity and not label:
+        return True
+    return bool(identity and label and file.identity_id == identity and label in file.labels)
+
+
 def _process_file(processor, job, file):
     profile = processor.profile
     fingerprint = None
@@ -93,7 +103,7 @@ def _process_file(processor, job, file):
         with _time_stage(job.id, file.id, "bundle_from_saved_extraction"):
             processor.txt2stix(txt2stix_data)
     else:
-        local_pdf_enabled = file.mode == "pdf" and str(profile.id) in settings.LOCAL_PDF_PROFILE_IDS
+        local_pdf_enabled = _use_local_pdf(file, profile)
         markdown = extraction = None
         if (
             is_reprocess and _reprocess_checkpoints_enabled(file)
