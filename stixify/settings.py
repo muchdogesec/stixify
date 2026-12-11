@@ -291,6 +291,10 @@ if REPORT_TASK_TIMEOUT_SECONDS < 0 or REPORT_TASK_TIMEOUT_GRACE_SECONDS <= 0:
 # Reuse stages from an interrupted reprocess with the same input and profile.
 REPROCESS_STAGE_CHECKPOINTS = os.getenv("REPROCESS_STAGE_CHECKPOINTS", "false").lower() == "true"
 
+REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS = int(os.getenv("REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS", "0"))
+if REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS < 0:
+    raise ValueError("Report import queue deadline must be nonnegative")
+
 CORE_REPORT_COMPLETION_BASE_URL = os.getenv("CORE_REPORT_COMPLETION_BASE_URL", "").rstrip("/")
 CORE_REPORT_COMPLETION_TOKEN = os.getenv("CORE_REPORT_COMPLETION_TOKEN", "")
 CORE_REPORT_COMPLETION_LABEL = os.getenv("CORE_REPORT_COMPLETION_LABEL", "").strip()
