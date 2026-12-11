@@ -911,3 +911,45 @@ def test_reprocess_reads_current_and_legacy_boolean_values(stored, expected):
 
     job = models.Job(extra={"skip_extraction": stored})
     assert _reprocess_skips_extraction(job) is expected
+
+
+
+def test_tracks_provider_usage_across_successful_and_failed_extraction(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from stixify.worker.process_post import _track_extraction_usage
+
+    usage = {"provider": "openai", "model": "gpt-6-luna",
+             "input_tokens": 15, "output_tokens": 4}
+
+    @contextmanager
+    def collect(sink):
+        nonlocal record
+        record = sink
+        yield
+
+    record = None
+
+    monkeypatch.setattr("stixify.worker.process_post.collect_provider_usage", collect)
+    job = SimpleNamespace(extra={"existing": True})
+
+    with _track_extraction_usage(job):
+        pass
+    assert job.extra == {"existing": True}
+
+    with _track_extraction_usage(job):
+        record(dict(usage, cached_input_tokens=3))
+    with pytest.raises(RuntimeError, match="failed after a provider reply"):
+        with _track_extraction_usage(job):
+            record(usage)
+            raise RuntimeError("failed after a provider reply")
+
+    assert job.extra == {
+        "existing": True,
+        "extraction_provider_usage": [{
+            "provider": "openai", "model": "gpt-6-luna", "responses": 2,
+            "input_tokens": 30, "output_tokens": 8, "cached_input_tokens": 3,
+            "responses_with_cached_tokens": 1,
+        }],
+    }
