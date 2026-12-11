@@ -16,7 +16,9 @@ from stixify.worker.report_completion import report_graph_is_visible
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("stage", ["metadata", "index"])
-def test_postgres_failure_preserves_graph(client, identity, stixifier_profile, monkeypatch, settings, tmp_path, stage):
+def test_postgres_failure_preserves_graph(
+    client, identity, stixifier_profile, monkeypatch, settings, tmp_path, stage, cleanup_report_graph,
+):
     broker = os.environ.get("STIXIFY_TEST_REDIS_URL")
     if not broker:
         pytest.skip("Set STIXIFY_TEST_REDIS_URL to exercise a real worker")
@@ -71,6 +73,7 @@ def test_postgres_failure_preserves_graph(client, identity, stixifier_profile, m
         }))
         assert uploaded.state == "completed", uploaded.error
         file = uploaded.file
+        cleanup_report_graph(file.report_id)
         object_path = f"/api/v1/reports/{file.report_id}/objects/?page_size=500&visible_to={identity.id}"
 
         def graph():
