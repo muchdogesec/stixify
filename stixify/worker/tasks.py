@@ -62,9 +62,12 @@ def finish_job(job_id, error=None, *, failure=None):
                 files = (job.extra or {}).get("file_ids", [])
                 if len(files) == 1:
                     file_id = files[0]
-            if file_id and models.File.objects.filter(
+            eligible_files = models.File.objects.filter(
                 pk=file_id, identity_id__in=settings.CORE_REPORT_COMPLETION_IDENTITIES,
-            ).exists():
+            )
+            if settings.CORE_REPORT_COMPLETION_LABEL:
+                eligible_files = eligible_files.filter(labels__contains=[settings.CORE_REPORT_COMPLETION_LABEL])
+            if file_id and eligible_files.exists():
                 visible_report = f"report--{file_id}" if job.state == models.JobState.COMPLETED else None
                 transaction.on_commit(
                     lambda: schedule_hosted_completion(str(job.pk), visible_report), robust=True,
