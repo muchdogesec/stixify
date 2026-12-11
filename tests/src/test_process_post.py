@@ -736,14 +736,64 @@ def test_object_value_replacement_rolls_back_on_insert_failure(stixify_file):
     assert stixify_file.object_values.get().pk == original.pk
 
 
+@pytest.mark.parametrize("file_count,queue_name,expected", [
+    (1, "bulk-test", None),
+    (2, "", None),
+    (2, "bulk-test", "bulk-test"),
+])
+def test_bulk_routing_sets_queue_on_every_chain_step(settings, file_count, queue_name, expected):
+    from types import SimpleNamespace
+
+    ids = [str(uuid.uuid4()) for _ in range(file_count)]
+    job = SimpleNamespace(
+        id=uuid.uuid4(), type=models.JobType.REPROCESS_FILES, extra={"file_ids": ids},
+    )
+    settings.BULK_REPROCESS_QUEUE = queue_name
+    with patch("stixify.worker.tasks.chain") as make_chain:
+        new_task(job)
+    steps = make_chain.call_args.args
+    assert [step.args for step in steps] == [(job.id, file_id) for file_id in ids]
+    assert [step.options.get("queue") for step in steps] == [expected] * file_count
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("global_enabled,pilot_identity,label,expected", [
+    (False, "", "", False),
+    (False, "matching", "", False),
+    (False, "", "pilot", False),
+    (False, "other", "pilot", False),
+    (False, "matching", "pilo", False),
+    (False, "matching", "pilot", True),
+    (True, "", "", True),
+])
+def test_reprocess_checkpoint_pilot_matches_identity_and_exact_label(
+    settings, stixify_file, global_enabled, pilot_identity, label, expected,
+):
+    from stixify.worker.process_post import _reprocess_checkpoints_enabled
+
+    stixify_file.labels = ["pilot", "other-label"]
+    settings.REPROCESS_STAGE_CHECKPOINTS = global_enabled
+    settings.REPROCESS_CHECKPOINT_PILOT_IDENTITY = (
+        stixify_file.identity_id if pilot_identity == "matching" else pilot_identity
+    )
+    settings.REPROCESS_CHECKPOINT_PILOT_LABEL = label
+
+    assert _reprocess_checkpoints_enabled(stixify_file) is expected
+
+
 @pytest.mark.django_db
 @pytest.mark.parametrize("failure_stage", ["txt2stix", "write_bundle"])
+@pytest.mark.parametrize("scoped_pilot", [False, True])
 def test_failed_reprocess_resumes_at_first_incomplete_stage(
-    stixify_file, tmp_path, settings, failure_stage,
+    stixify_file, tmp_path, settings, failure_stage, scoped_pilot,
 ):
     from stixify.worker.process_post import _process_file
 
-    settings.REPROCESS_STAGE_CHECKPOINTS = True
+    settings.REPROCESS_STAGE_CHECKPOINTS = not scoped_pilot
+    if scoped_pilot:
+        stixify_file.labels = ["checkpoint-pilot"]
+        settings.REPROCESS_CHECKPOINT_PILOT_IDENTITY = stixify_file.identity_id
+        settings.REPROCESS_CHECKPOINT_PILOT_LABEL = "checkpoint-pilot"
     settings.INPUT_TOKEN_LIMIT = 10000
     stixify_file.profile.ignore_image_refs = True
     source = tmp_path / "report.md"

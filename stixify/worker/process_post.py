@@ -70,6 +70,14 @@ def _reprocess_skips_extraction(job):
     return value is True or value == "True"
 
 
+def _reprocess_checkpoints_enabled(file):
+    if settings.REPROCESS_STAGE_CHECKPOINTS:
+        return True
+    identity = settings.REPROCESS_CHECKPOINT_PILOT_IDENTITY
+    label = settings.REPROCESS_CHECKPOINT_PILOT_LABEL
+    return bool(identity and label and file.identity_id == identity and label in file.labels)
+
+
 def _process_file(processor, job, file):
     profile = processor.profile
     fingerprint = None
@@ -88,7 +96,7 @@ def _process_file(processor, job, file):
         local_pdf_enabled = file.mode == "pdf" and str(profile.id) in settings.LOCAL_PDF_PROFILE_IDS
         markdown = extraction = None
         if (
-            settings.REPROCESS_STAGE_CHECKPOINTS and is_reprocess
+            is_reprocess and _reprocess_checkpoints_enabled(file)
             and file.mode == file.process_mode and not profile.extract_text_from_image
             and profile.ignore_image_refs
         ):
@@ -132,15 +140,15 @@ def _process_file(processor, job, file):
 
 
 def process_post_impl(job_id, file_id=None, *args):
-    from stixify.worker.tasks import TERMINAL_STATES, finish_job
+    from stixify.worker.tasks import TERMINAL_STATES, claim_report_import, finish_job
 
     job = Job.objects.get(id=job_id)
     if job.state in TERMINAL_STATES:
         return job_id
     if job.type == models.JobType.IMPORT_FILE:
         worker_started = timezone.now()
-        job.extra = job.extra or {}
-        job.extra.setdefault("worker_started_at", worker_started.isoformat())
+        if not claim_report_import(job, worker_started):
+            return job_id
         logging.info(
             "Job %s file %s stage=queue elapsed_seconds=%.3f",
             job.id, job.file_id, (worker_started - job.run_datetime).total_seconds(),
@@ -166,8 +174,9 @@ def process_post_impl(job_id, file_id=None, *args):
     try:
         if detached_reprocess:
             file = File.objects.get(pk=file_id)
-        job.state = models.JobState.PROCESSING
-        job.save()
+        if job.type != models.JobType.IMPORT_FILE:
+            job.state = models.JobState.PROCESSING
+            job.save()
         processing_profile = file.profile
         if job.type == models.JobType.REPROCESS_FILES and (job.extra or {}).get(
             "profile_id"

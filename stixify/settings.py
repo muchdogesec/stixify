@@ -289,6 +289,9 @@ LOCAL_PDF_PROFILE_IDS = frozenset(
 LOCAL_PDF_FALLBACK_PAGES_PER_DAY = int(os.getenv("LOCAL_PDF_FALLBACK_PAGES_PER_DAY", "0"))
 LOCAL_PDF_FALLBACK_PAGES_PER_JOB = int(os.getenv("LOCAL_PDF_FALLBACK_PAGES_PER_JOB", "0"))
 
+# Leave blank until a dedicated bulk worker is running.
+BULK_REPROCESS_QUEUE = os.getenv("BULK_REPROCESS_QUEUE", "").strip()
+
 
 # Apply these limits per file, including each file in a reprocess chain.
 REPORT_TASK_TIMEOUT_SECONDS = int(os.getenv("REPORT_TASK_TIMEOUT_SECONDS", "0"))
@@ -298,6 +301,12 @@ if REPORT_TASK_TIMEOUT_SECONDS < 0 or REPORT_TASK_TIMEOUT_GRACE_SECONDS <= 0:
 
 # Reuse stages from an interrupted reprocess with the same input and profile.
 REPROCESS_STAGE_CHECKPOINTS = os.getenv("REPROCESS_STAGE_CHECKPOINTS", "false").lower() == "true"
+REPROCESS_CHECKPOINT_PILOT_IDENTITY = os.getenv("REPROCESS_CHECKPOINT_PILOT_IDENTITY", "").strip()
+REPROCESS_CHECKPOINT_PILOT_LABEL = os.getenv("REPROCESS_CHECKPOINT_PILOT_LABEL", "").strip()
+
+REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS = int(os.getenv("REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS", "0"))
+if REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS < 0:
+    raise ValueError("Report import queue deadline must be nonnegative")
 
 CORE_REPORT_COMPLETION_BASE_URL = os.getenv("CORE_REPORT_COMPLETION_BASE_URL", "").rstrip("/")
 CORE_REPORT_COMPLETION_TOKEN = os.getenv("CORE_REPORT_COMPLETION_TOKEN", "")
