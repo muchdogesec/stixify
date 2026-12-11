@@ -117,9 +117,12 @@ def process_post_impl(job_id, file_id=None, *args):
     if job.state in TERMINAL_STATES:
         return job_id
     if job.type == models.JobType.IMPORT_FILE:
+        worker_started = timezone.now()
+        job.extra = job.extra or {}
+        job.extra.setdefault("worker_started_at", worker_started.isoformat())
         logging.info(
             "Job %s file %s stage=queue elapsed_seconds=%.3f",
-            job.id, job.file_id, (timezone.now() - job.run_datetime).total_seconds(),
+            job.id, job.file_id, (worker_started - job.run_datetime).total_seconds(),
         )
     detached_reprocess = (
         job.type == models.JobType.REPROCESS_FILES and file_id is not None

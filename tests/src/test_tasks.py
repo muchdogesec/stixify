@@ -165,3 +165,38 @@ def test_prefork_deadline_finishes_report_job(stixify_job, monkeypatch, soft_lim
     assert stixify_job.state == models.JobState.FAILED
     assert stixify_job.completion_time is not None
     assert expected in stixify_job.error
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("job_type", [models.JobType.IMPORT_FILE, models.JobType.REPROCESS_FILES])
+def test_unavailable_broker_finishes_job_without_worker_start(stixify_job, monkeypatch, job_type):
+    from socket import socket
+
+    from celery import Celery
+    from kombu.exceptions import OperationalError
+
+    stixify_job.type = job_type
+    stixify_job.save(update_fields=["type"])
+    with socket() as refused:
+        refused.bind(("127.0.0.1", 0))
+        broker = f"redis://127.0.0.1:{refused.getsockname()[1]}/0"
+        monkeypatch.setenv("CELERY_BROKER_URL", broker)
+        # Use a fresh producer pool. Earlier prefork tests opened a good
+        # Redis connection that must not satisfy this failure probe.
+        with Celery("broker-outage-test", broker=broker, set_as_current=False) as isolated_app:
+            @isolated_app.task(shared=False)
+            def report_task(*args):
+                return None
+
+            monkeypatch.setattr(tasks, "process_post", report_task)
+            with pytest.raises(OperationalError):
+                tasks.new_task(stixify_job)
+
+    stixify_job.refresh_from_db()
+    assert stixify_job.state == models.JobState.FAILED
+    assert stixify_job.completion_time is not None
+    assert "worker_started_at" not in (stixify_job.extra or {})
+    if job_type == models.JobType.REPROCESS_FILES:
+        assert stixify_job.file_id is not None
+    else:
+        assert stixify_job.file_id is None
