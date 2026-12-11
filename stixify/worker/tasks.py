@@ -1,5 +1,6 @@
 import logging
 import uuid
+from datetime import timedelta
 from billiard.einfo import ExceptionWithTraceback
 from django.conf import settings
 from django.db import transaction
@@ -20,10 +21,15 @@ TERMINAL_STATES = (
 )
 
 
-def finish_job(job_id, error=None):
+QUEUE_TIMEOUT_ERROR = "Report processing did not start before its queue deadline. Submit the report again to retry."
+
+
+def finish_job(job_id, error=None, *, pending_only=False):
     """Persist completion before attempting cleanup of external resources."""
     with transaction.atomic():
         job = Job.objects.select_for_update().get(pk=job_id)
+        if pending_only and job.state != models.JobState.PENDING:
+            return
         if job.state in TERMINAL_STATES and job.completion_time is not None:
             return
         if error:
@@ -195,3 +201,33 @@ def sweep_reprocess_checkpoints():
     from stixify.worker.reprocess_checkpoint import delete_expired_checkpoints
 
     delete_expired_checkpoints()
+
+
+def _report_import_queue_cutoff():
+    seconds = settings.REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS
+    return timezone.now() - timedelta(seconds=seconds) if seconds else None
+
+
+def claim_report_import(job):
+    cutoff = _report_import_queue_cutoff()
+    if cutoff is not None and job.run_datetime <= cutoff:
+        finish_job(job.pk, QUEUE_TIMEOUT_ERROR, pending_only=True)
+        return False
+    return bool(Job.objects.filter(pk=job.pk, state=models.JobState.PENDING).update(
+        state=models.JobState.PROCESSING,
+    ))
+
+
+@shared_task
+def expire_pending_report_imports():
+    cutoff = _report_import_queue_cutoff()
+    if cutoff is None:
+        return
+    expired = Job.objects.filter(
+        type=models.JobType.IMPORT_FILE, state=models.JobState.PENDING, run_datetime__lte=cutoff,
+    ).order_by("run_datetime").values_list("pk", flat=True)[:100]
+    for job_id in list(expired):
+        try:
+            finish_job(job_id, QUEUE_TIMEOUT_ERROR, pending_only=True)
+        except Job.DoesNotExist:
+            continue

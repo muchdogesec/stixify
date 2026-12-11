@@ -165,3 +165,81 @@ def test_prefork_deadline_finishes_report_job(stixify_job, monkeypatch, soft_lim
     assert stixify_job.state == models.JobState.FAILED
     assert stixify_job.completion_time is not None
     assert expected in stixify_job.error
+
+
+@pytest.mark.django_db
+def test_only_unstarted_imports_exceeding_queue_deadline_are_expired(settings):
+    from datetime import timedelta
+
+    settings.REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS = 60
+    old_import = models.Job.objects.create()
+    running = models.Job.objects.create(state=models.JobState.PROCESSING)
+    bulk = models.Job.objects.create(type=models.JobType.REPROCESS_FILES)
+    fresh = models.Job.objects.create()
+    models.Job.objects.filter(pk__in=[old_import.pk, running.pk, bulk.pk]).update(
+        run_datetime=tasks.timezone.now() - timedelta(minutes=5),
+    )
+
+    tasks.expire_pending_report_imports()
+
+    old_import.refresh_from_db()
+    assert old_import.state == models.JobState.FAILED
+    assert old_import.error == tasks.QUEUE_TIMEOUT_ERROR
+    assert old_import.completion_time is not None
+    for job, expected in ((running, models.JobState.PROCESSING), (bulk, models.JobState.PENDING),
+                          (fresh, models.JobState.PENDING)):
+        job.refresh_from_db()
+        assert job.state == expected
+
+
+@pytest.mark.django_db
+def test_worker_does_not_start_an_import_queued_past_deadline(stixify_job, settings):
+    from datetime import timedelta
+
+    settings.REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS = 60
+    models.Job.objects.filter(pk=stixify_job.pk).update(
+        run_datetime=tasks.timezone.now() - timedelta(minutes=5),
+    )
+    with patch("stixify.worker.process_post.StixifyProcessor") as processor:
+        process_post(stixify_job.pk)
+
+    stixify_job.refresh_from_db()
+    assert stixify_job.state == models.JobState.FAILED
+    assert stixify_job.error == tasks.QUEUE_TIMEOUT_ERROR
+    processor.assert_not_called()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_worker_claim_and_pending_expiry_are_mutually_exclusive(settings):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connections
+
+    settings.REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS = 0
+    job = models.Job.objects.create()
+    barrier = Barrier(2)
+
+    def claim():
+        try:
+            barrier.wait(timeout=5)
+            return tasks.claim_report_import(job)
+        finally:
+            connections.close_all()
+
+    def expire():
+        try:
+            barrier.wait(timeout=5)
+            tasks.finish_job(job.pk, tasks.QUEUE_TIMEOUT_ERROR, pending_only=True)
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        claiming = workers.submit(claim)
+        expiry = workers.submit(expire)
+        was_claimed = claiming.result(timeout=10)
+        expiry.result(timeout=10)
+
+    job.refresh_from_db()
+    assert job.state == (models.JobState.PROCESSING if was_claimed else models.JobState.FAILED)
+    assert bool(job.completion_time) is not was_claimed

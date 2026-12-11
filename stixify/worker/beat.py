@@ -11,6 +11,11 @@ app.conf.beat_schedule = {
         "task": "stixify.worker.tasks.auto_refresh_statistics_data",
         "schedule": timedelta(minutes=10),
     },
+    "expire_pending_report_imports": {
+        "task": "stixify.worker.tasks.expire_pending_report_imports",
+        "schedule": timedelta(minutes=1),
+        "options": {"expires": 60},
+    },
     "sweep_reprocess_checkpoints": {
         "task": "stixify.worker.tasks.sweep_reprocess_checkpoints",
         "schedule": timedelta(hours=1),
