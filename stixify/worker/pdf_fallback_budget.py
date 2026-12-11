@@ -24,13 +24,17 @@ def reserve_pdf_fallback(job_id, file_id, pages):
         )
     job_pages = reservations.aggregate(total=Sum("pages", default=0))["total"]
     if job_pages + pages > settings.LOCAL_PDF_FALLBACK_PAGES_PER_JOB:
-        raise PDFConversionBudgetExceeded("Paid PDF conversion would exceed the job page limit")
+        raise PDFConversionBudgetExceeded(
+            "Paid PDF conversion would exceed the job page limit. Split the PDF into smaller files."
+        )
 
     date = timezone.now().astimezone(UTC).date()
     day, _ = PDFConversionBudgetDay.objects.get_or_create(date=date)
     day = PDFConversionBudgetDay.objects.select_for_update().get(pk=day.pk)
     if day.reserved_pages + pages > settings.LOCAL_PDF_FALLBACK_PAGES_PER_DAY:
-        raise PDFConversionBudgetExceeded("Paid PDF conversion would exceed today's page limit")
+        raise PDFConversionBudgetExceeded(
+            "Paid PDF conversion would exceed today's page limit. Retry after the daily UTC reset."
+        )
 
     # Retain the reservation if submission times out and billing is uncertain.
     # A duplicate delivery cannot issue another paid request for the same file.

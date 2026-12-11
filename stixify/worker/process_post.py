@@ -16,6 +16,7 @@ from stixify.web import models
 from stixify.web.models import File, Job
 from stixify.web.values.values import collect_object_values, replace_object_values
 from stixify.worker import pdf_converter, reprocess_checkpoint
+from stixify.worker.pdf_fallback_budget import PDFConversionBudgetExceeded
 from stixify.worker.upload_lock import upload_lock
 
 
@@ -312,6 +313,8 @@ def process_post_impl(job_id, file_id=None, *args):
         job.extra = job.extra or {}
         if isinstance(e, ReportStageTimeout):
             job.extra.setdefault("failure", {"code": "stage_deadline_exceeded", "stage": e.stage})
+        elif isinstance(e, PDFConversionBudgetExceeded):
+            job.extra.setdefault("failure", {"code": "pdf_fallback_budget_exceeded", "stage": "file2txt"})
         else:
             job.extra.setdefault("failure", {"code": "file_processing_failed"})
         if detached_reprocess:
