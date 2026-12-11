@@ -4,4 +4,6 @@ pytest-subtests
 pytest-cov
 pytest-django
 schemathesis==4.0.0
+# Schemathesis 4.0.0 requires the internal many helper removed in Hypothesis 6.172.
+hypothesis==6.171.0
 python-dateutil
