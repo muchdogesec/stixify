@@ -4,7 +4,7 @@ import uuid
 from stixify.web import models
 from stixify.classifier.models import DocumentEmbedding
 from stixify.web.serializers import FileSerializer, JobSerializer
-from stixify.web.views import FileView
+from stixify.web.views import FileView, _input_size_band
 import pytest
 from unittest.mock import patch
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -38,10 +38,22 @@ def test_create(client, stixifier_profile, api_schema, identity):
         file = models.File.objects.get(pk="567681d6-2817-4d84-84fb-87b2f059b92e")
         mock_job_serializer_cls.assert_called_once_with(job, **mock_job_serializer_cls.call_args[1])
         mock_new_task.assert_called_once_with(job)
+        assert job.extra["input_size_band"] == "under-1-mib"
+        assert resp.data["extra"]["input_size_band"] == "under-1-mib"
         assert resp.data["file"]["id"] == "567681d6-2817-4d84-84fb-87b2f059b92e"
         assert file.file.read() == b"file content"
         resp.wsgi_request.FILES.clear()
         api_schema['/api/v1/files/']['POST'].validate_response(Transport.get_st_response(resp))
+
+
+@pytest.mark.parametrize(("size_bytes", "band"), [
+    (1024**2 - 1, "under-1-mib"),
+    (1024**2, "1-to-10-mib"),
+    (10 * 1024**2, "1-to-10-mib"),
+    (10 * 1024**2 + 1, "over-10-mib"),
+])
+def test_input_size_band_boundaries(size_bytes, band):
+    assert _input_size_band(size_bytes) == band
 
 
 @pytest.mark.django_db
