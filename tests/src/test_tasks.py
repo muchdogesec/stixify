@@ -111,3 +111,57 @@ def test_soft_timeout_names_the_innermost_stage():
         with _time_stage("job-id", "file-id", "outer"):
             with _time_stage("job-id", "file-id", "file2txt"):
                 raise SoftTimeLimitExceeded()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("soft_limit,expected", [
+    (1, "deadline during file2txt"),
+    (None, "worker deadline"),
+])
+def test_prefork_deadline_finishes_report_job(stixify_job, monkeypatch, soft_limit, expected):
+    import os
+    from time import monotonic, sleep
+    from uuid import uuid4
+
+    from celery.contrib.testing.worker import start_worker
+    from django.db import connections
+
+    from stixify.worker import process_post as processing
+    from stixify.worker.celery import app
+
+    def blocked_conversion(job_id, *args):
+        with processing._time_stage(job_id, "fixture", "file2txt"):
+            sleep(15)
+
+    record_failure = tasks.record_task_failure
+
+    def record_failure_and_close_connection(*args):
+        try:
+            return record_failure(*args)
+        finally:
+            # The embedded worker runs in its own thread and owns this connection.
+            connections.close_all()
+
+    stixify_job.type = models.JobType.REPROCESS_FILES
+    stixify_job.save(update_fields=["type"])
+    monkeypatch.setattr(tasks, "record_task_failure", record_failure_and_close_connection)
+    monkeypatch.setattr(processing, "process_post_impl", blocked_conversion)
+    monkeypatch.setattr(process_post, "soft_time_limit", None)
+    monkeypatch.setitem(app.conf, "broker_url", os.environ["STIXIFY_TEST_REDIS_URL"])
+    queue = f"stixify-deadline-{uuid4()}"
+    connections.close_all()
+
+    with start_worker(app, pool="prefork", concurrency=1, queues=[queue], perform_ping_check=False):
+        process_post.apply_async(
+            (str(stixify_job.id),), queue=queue, time_limit=3, soft_time_limit=soft_limit,
+        )
+        deadline = monotonic() + 12
+        while monotonic() < deadline:
+            stixify_job.refresh_from_db()
+            if stixify_job.completion_time is not None:
+                break
+            sleep(0.1)
+
+    assert stixify_job.state == models.JobState.FAILED
+    assert stixify_job.completion_time is not None
+    assert expected in stixify_job.error
