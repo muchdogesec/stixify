@@ -22,6 +22,7 @@ def test_postgres_failure_preserves_graph(
     broker = os.environ.get("STIXIFY_TEST_REDIS_URL")
     if not broker:
         pytest.skip("Set STIXIFY_TEST_REDIS_URL to exercise a real worker")
+    settings.CELERY_BROKER_URL = broker
     settings.MEDIA_ROOT = tmp_path
     settings.REPROCESS_STAGE_CHECKPOINTS = True
     original_profile = stixifier_profile
