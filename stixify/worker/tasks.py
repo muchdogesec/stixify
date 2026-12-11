@@ -12,6 +12,7 @@ from celery.worker.request import Request
 from stixify.web.values.statistics import build_data_and_add_to_cache
 
 from stixify.worker import helpers
+from stixify.worker.report_completion import schedule_hosted_completion
 
 
 POLL_INTERVAL = 1
@@ -46,6 +47,24 @@ def finish_job(job_id, error=None):
         job.state = models.JobState.FAILED if job.error else models.JobState.COMPLETED
         job.completion_time = timezone.now()
         job.save(update_fields=["state", "error", "extra", "completion_time"])
+        if (
+            job.type in (models.JobType.IMPORT_FILE, models.JobType.REPROCESS_FILES)
+            and settings.CORE_REPORT_COMPLETION_BASE_URL
+            and settings.CORE_REPORT_COMPLETION_TOKEN
+            and settings.CORE_REPORT_COMPLETION_IDENTITIES
+        ):
+            file_id = job.file_id
+            if job.type == models.JobType.REPROCESS_FILES and file_id is None:
+                files = (job.extra or {}).get("file_ids", [])
+                if len(files) == 1:
+                    file_id = files[0]
+            if file_id and models.File.objects.filter(
+                pk=file_id, identity_id__in=settings.CORE_REPORT_COMPLETION_IDENTITIES,
+            ).exists():
+                visible_report = f"report--{file_id}" if job.state == models.JobState.COMPLETED else None
+                transaction.on_commit(
+                    lambda: schedule_hosted_completion(str(job.pk), visible_report), robust=True,
+                )
 
     if job.state == models.JobState.FAILED and job.type == models.JobType.IMPORT_FILE:
         try:

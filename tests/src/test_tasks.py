@@ -151,7 +151,11 @@ def test_prefork_deadline_finishes_report_job(stixify_job, monkeypatch, soft_lim
     queue = f"stixify-deadline-{uuid4()}"
     connections.close_all()
 
-    with start_worker(app, pool="prefork", concurrency=1, queues=[queue], perform_ping_check=False):
+    # After a hard timeout Celery replaces the killed child before shutdown completes.
+    with start_worker(
+        app, pool="prefork", concurrency=1, queues=[queue],
+        perform_ping_check=False, shutdown_timeout=30,
+    ):
         process_post.apply_async(
             (str(stixify_job.id),), queue=queue, time_limit=3, soft_time_limit=soft_limit,
         )
