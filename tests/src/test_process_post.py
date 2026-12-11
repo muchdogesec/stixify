@@ -726,3 +726,11 @@ def test_object_value_replacement_rolls_back_on_insert_failure(stixify_file):
         replace_object_values(stixify_file, {replacement["stix_id"]: replacement})
 
     assert stixify_file.object_values.get().pk == original.pk
+
+
+@pytest.mark.parametrize("stored,expected", [(False, False), (True, True), ("False", False), ("True", True)])
+def test_reprocess_reads_current_and_legacy_boolean_values(stored, expected):
+    from stixify.worker.process_post import _reprocess_skips_extraction
+
+    job = models.Job(extra={"skip_extraction": stored})
+    assert _reprocess_skips_extraction(job) is expected

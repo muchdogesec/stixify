@@ -622,16 +622,21 @@ def test_file_pdf_with_pdf(client, stixify_file, api_schema):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("skip_extraction", [True, False])
 def test_reprocess_single_file_creates_detached_job(
-    client, stixify_file, api_schema
+    client, stixify_file, api_schema, skip_extraction
 ):
     stixify_file.txt2stix_data = {"existing": True}
     stixify_file.save(update_fields=["txt2stix_data"])
 
+    payload = {"skip_extraction": skip_extraction}
+    if not skip_extraction:
+        payload["profile_id"] = str(stixify_file.profile_id)
+
     with patch("stixify.worker.tasks.new_task") as mock_new_task:
         response = client.patch(
             f"/api/v1/files/{stixify_file.id}/reprocess/",
-            data=json.dumps({"skip_extraction": True}),
+            data=json.dumps(payload),
             content_type="application/json",
         )
 
@@ -639,6 +644,7 @@ def test_reprocess_single_file_creates_detached_job(
     job = models.Job.objects.get(pk=response.data["id"])
     assert job.file is None
     assert job.type == models.JobType.REPROCESS_FILES
+    assert job.extra["skip_extraction"] is skip_extraction
     assert job.extra["file_ids"] == [str(stixify_file.id)]
     assert job.extra["progress"]["total_items"] == 1
     mock_new_task.assert_called_once_with(job)
