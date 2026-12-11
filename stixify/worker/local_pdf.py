@@ -238,10 +238,14 @@ def convert_opted_in_pdf(processor, job_id, file_id, vision_key):
     from io import BytesIO
 
     from pypdf import PdfReader
+    from pypdf.errors import PdfReadError
 
     # Page counting is required before any paid submission.
-    reader = PdfReader(processor.filename)
-    page_count = len(reader.pages)
+    try:
+        reader = PdfReader(processor.filename)
+        page_count = len(reader.pages)
+    except (PdfReadError, OSError, ValueError) as exc:
+        raise MarkerAPIError("Could not read the PDF. Upload an intact, unlocked PDF and retry.") from exc
     if page_count < 1:
         raise MarkerAPIError("PDF has no pages to convert")
 

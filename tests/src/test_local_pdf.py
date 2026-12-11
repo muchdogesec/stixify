@@ -236,3 +236,27 @@ def test_local_preview_normalizes_mapped_hyphens_and_rejects_unmapped_controls()
     assert _normalize_pdf_text("The state\x02sponsored incident references CVE\x022025-12345.") == source
     assert not _is_readable(source, source + "\x00")
     assert not _is_readable(source, source + "\x02")
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_unreadable_pdf_fails_before_paid_conversion(tmp_path, monkeypatch, protected):
+    from unittest.mock import Mock
+
+    from pypdf import PdfWriter
+    from stixify.worker import local_pdf
+
+    source = tmp_path / "unreadable.pdf"
+    if protected:
+        writer = PdfWriter()
+        writer.add_blank_page(72, 72)
+        writer.encrypt("test-only-password")
+        writer.write(source)
+    else:
+        source.write_bytes(b"%PDF-1.4\n")
+    paid = Mock()
+    monkeypatch.setattr(local_pdf, "FastPDFParser", paid)
+
+    with pytest.raises(local_pdf.MarkerAPIError, match="intact, unlocked PDF"):
+        local_pdf.convert_opted_in_pdf(Mock(filename=source), uuid4(), uuid4(), None)
+
+    paid.assert_not_called()
