@@ -122,7 +122,9 @@ def test_notice_delivery_timeout_is_best_effort(configured_notice, monkeypatch):
     warning.assert_called_once_with("Could not send hosted completion notice for job %s", job_id)
 
 
-def test_notice_queue_failure_is_best_effort(monkeypatch):
+@pytest.mark.parametrize("notice_queue", ["", "completion-notices"])
+def test_notice_queue_failure_is_best_effort(monkeypatch, settings, notice_queue):
+    settings.CORE_REPORT_COMPLETION_QUEUE = notice_queue
     send = Mock(side_effect=OperationalError)
     warning = Mock()
     monkeypatch.setattr(report_completion.logger, "warning", warning)
@@ -131,6 +133,7 @@ def test_notice_queue_failure_is_best_effort(monkeypatch):
     report_completion.schedule_hosted_completion(job_id, None)
     assert send.call_args.kwargs["expires"] == 45
     assert not send.call_args.kwargs["retry"]
+    assert send.call_args.kwargs["queue"] == (notice_queue or None)
     warning.assert_called_once_with("Could not queue hosted completion notice for job %s", job_id)
 
 

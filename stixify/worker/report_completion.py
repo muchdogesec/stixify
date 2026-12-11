@@ -24,6 +24,7 @@ def schedule_hosted_completion(job_id, report_id):
         }) as connection:
             notify_hosted_completion.apply_async(
                 (job_id, report_id), connection=connection, retry=False, expires=45,
+                queue=settings.CORE_REPORT_COMPLETION_QUEUE or None,
             )
     except (OperationalError, RedisError, OSError):
         logger.warning("Could not queue hosted completion notice for job %s", job_id)
