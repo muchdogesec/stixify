@@ -70,6 +70,14 @@ def _reprocess_skips_extraction(job):
     return value is True or value == "True"
 
 
+def _reprocess_checkpoints_enabled(file):
+    if settings.REPROCESS_STAGE_CHECKPOINTS:
+        return True
+    identity = settings.REPROCESS_CHECKPOINT_PILOT_IDENTITY
+    label = settings.REPROCESS_CHECKPOINT_PILOT_LABEL
+    return bool(identity and label and file.identity_id == identity and label in file.labels)
+
+
 def _process_file(processor, job, file):
     profile = processor.profile
     fingerprint = None
@@ -87,7 +95,7 @@ def _process_file(processor, job, file):
     else:
         markdown = extraction = None
         if (
-            settings.REPROCESS_STAGE_CHECKPOINTS and is_reprocess
+            is_reprocess and _reprocess_checkpoints_enabled(file)
             and file.mode == file.process_mode and not profile.extract_text_from_image
             and profile.ignore_image_refs
         ):
