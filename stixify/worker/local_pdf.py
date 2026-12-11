@@ -209,7 +209,8 @@ def convert_opted_in_pdf(processor, job_id, file_id, vision_key):
         raise MarkerAPIError("PDF has no pages to convert")
 
     pages = None
-    if processor.profile.ignore_image_refs and not processor.profile.extract_text_from_image:
+    profile = processor.profile
+    if profile.ignore_image_refs and profile.ignore_link_refs and not profile.extract_text_from_image:
         try:
             pages = local_pages(processor.filename, reader.pages)
         except (ValueError, OSError, RuntimeError) as exc:
