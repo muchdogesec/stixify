@@ -92,3 +92,22 @@ def test_chain_publish_failure_records_terminal_status(stixify_job):
     assert stixify_job.state == models.JobState.FAILED
     assert stixify_job.completion_time is not None
     assert "broker offline" in stixify_job.error
+
+
+def test_file_task_uses_configured_deadlines(settings):
+    expected_soft = settings.REPORT_TASK_TIMEOUT_SECONDS or None
+    expected_hard = (
+        expected_soft + settings.REPORT_TASK_TIMEOUT_GRACE_SECONDS if expected_soft else None
+    )
+    assert process_post.soft_time_limit == expected_soft
+    assert process_post.time_limit == expected_hard
+
+
+def test_soft_timeout_names_the_innermost_stage():
+    from celery.exceptions import SoftTimeLimitExceeded
+    from stixify.worker.process_post import _time_stage
+
+    with pytest.raises(TimeoutError, match="deadline during file2txt"):
+        with _time_stage("job-id", "file-id", "outer"):
+            with _time_stage("job-id", "file-id", "file2txt"):
+                raise SoftTimeLimitExceeded()

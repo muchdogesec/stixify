@@ -1,6 +1,7 @@
 import logging
 import uuid
 from billiard.einfo import ExceptionWithTraceback
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from stixify.web.models import Job
@@ -60,7 +61,11 @@ def record_task_failure(args, kwargs, exception):
     if job_id is None:
         return
     try:
-        finish_job(job_id, f"task failed: {str(exception) or type(exception).__name__}")
+        if isinstance(exception, TimeLimitExceeded):
+            detail = f" ({exception.args[0]} seconds)" if exception.args else ""
+            finish_job(job_id, f"Report processing exceeded the worker deadline{detail}. You can retry the report.")
+        else:
+            finish_job(job_id, f"task failed: {str(exception) or type(exception).__name__}")
     except Job.DoesNotExist:
         logging.warning("Job %s no longer exists", job_id)
     except Exception:
@@ -140,7 +145,14 @@ def create_reprocessing_job(file_ids, options: dict = None):
     new_task(job)
     return job
 
-@shared_task(base=JobTask)
+@shared_task(
+    base=JobTask,
+    soft_time_limit=settings.REPORT_TASK_TIMEOUT_SECONDS or None,
+    time_limit=(
+        settings.REPORT_TASK_TIMEOUT_SECONDS + settings.REPORT_TASK_TIMEOUT_GRACE_SECONDS
+        if settings.REPORT_TASK_TIMEOUT_SECONDS else None
+    ),
+)
 def process_post(job_id, file_id=None, *args):
     from stixify.worker.process_post import process_post_impl
 

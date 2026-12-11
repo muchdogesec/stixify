@@ -281,3 +281,9 @@ CLASSIFIER_MODEL_PATH = os.getenv("CLASSIFIER_MODEL_PATH", os.path.join(BASE_DIR
 CLASSIFIER_CONCURRENCY = int(os.getenv("CLASSIFIER_CONCURRENCY", 12))
 CREATE_EMBEDDING_INCLUDE_NON_INCIDENT = bool(os.getenv("CREATE_EMBEDDING_INCLUDE_NON_INCIDENT", False))
 REPROCESS_MAX_FAILED_PROCESSES = int(os.getenv("REPROCESS_MAX_FAILED_PROCESSES", 10))
+
+# Apply these limits per file, including each file in a reprocess chain.
+REPORT_TASK_TIMEOUT_SECONDS = int(os.getenv("REPORT_TASK_TIMEOUT_SECONDS", "0"))
+REPORT_TASK_TIMEOUT_GRACE_SECONDS = int(os.getenv("REPORT_TASK_TIMEOUT_GRACE_SECONDS", "30"))
+if REPORT_TASK_TIMEOUT_SECONDS < 0 or REPORT_TASK_TIMEOUT_GRACE_SECONDS <= 0:
+    raise ValueError("Report deadline must be nonnegative and its grace period must be positive")
