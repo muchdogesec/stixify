@@ -38,3 +38,7 @@ gunicorn==23.0.0
 scikit-learn
 pgvector
 hdbscan
+
+# Explicit local PDF pilot
+kreuzberg==4.10.4
+pypdf==7.3.1

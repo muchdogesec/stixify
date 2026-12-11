@@ -77,11 +77,19 @@ def test_new_task_detached_reprocesses_each_file(stixify_file):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("error", ["", "some error"])
-def test_process_post_job__fails(stixify_job, error):
+@pytest.mark.parametrize("error,budget_failure,code", [
+    ("", False, {"code": "file_processing_failed"}),
+    ("some error", False, {"code": "file_processing_failed"}),
+    ("Paid PDF conversion would exceed the job page limit", True,
+     {"code": "pdf_fallback_budget_exceeded", "stage": "file2txt"}),
+])
+def test_process_post_job__fails(stixify_job, error, budget_failure, code):
+    from stixify.worker.pdf_fallback_budget import PDFConversionBudgetExceeded
+
+    exception = PDFConversionBudgetExceeded(error) if budget_failure else ValueError(error)
     with (
         patch(
-            "stixify.worker.process_post.StixifyProcessor", side_effect=ValueError(error)
+            "stixify.worker.process_post.StixifyProcessor", side_effect=exception
         ) as mock_stixify_processor_cls,
     ):
         process_post.si(stixify_job.id).delay()
@@ -89,7 +97,7 @@ def test_process_post_job__fails(stixify_job, error):
         assert stixify_job.error == "failed to process file" + (f": {error}" if error else "")
         assert stixify_job.state == models.JobState.FAILED
         assert stixify_job.completion_time is not None
-        assert stixify_job.extra["failure"] == {"code": "file_processing_failed"}
+        assert stixify_job.extra["failure"] == code
         assert datetime.fromisoformat(stixify_job.extra["worker_started_at"]) <= stixify_job.completion_time
 
 

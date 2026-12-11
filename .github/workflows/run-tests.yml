@@ -47,13 +47,18 @@ jobs:
               echo "SERVICE_BASE_URL=http://$IP_ADDRESS:18529/" >> "$GITHUB_OUTPUT"
               cat "$GITHUB_OUTPUT"
 
-      - name: Setup environment
-        id: setup_environment
-        run: |
-          pip install -r requirements.txt -r tests/requirements.txt
-          export PLAYWRIGHT_BROWSERS_PATH=~/.cache/ms-playwright
-          sudo PATH="$PATH" PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH bash ./install_deps.sh
+      - name: Install Python dependencies
+        timeout-minutes: 10
+        run: python -m pip install -r requirements.txt -r tests/requirements.txt
 
+      - name: Install browser and document tools
+        timeout-minutes: 15
+        run: |
+          sudo env DEBIAN_FRONTEND=noninteractive PATH="$PATH" \
+            PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright" bash ./install_deps.sh
+
+      - name: Configure test services
+        run: |
           echo ARANGODB_HOST_URL="http://${{ steps.get_ip.outputs.IP_ADDRESS }}:18529" >> tests/tests.env
           echo POSTGRES_HOST="${{ steps.get_ip.outputs.IP_ADDRESS }}" >> tests/tests.env
           echo STIXIFY_TEST_REDIS_URL="redis://${{ steps.get_ip.outputs.IP_ADDRESS }}:16379/15" >> tests/tests.env

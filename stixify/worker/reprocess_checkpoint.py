@@ -23,7 +23,7 @@ def _stage_versions():
     return {package: version(package) for package in ("file2txt", "dogesec-commons", "txt2stix")}
 
 
-def checkpoint_fingerprint(processor):
+def checkpoint_fingerprint(processor, *, pdf_converter_version=None):
     with processor.filename.open("rb") as source:
         digest = file_digest(source, "sha256").hexdigest()
     key = {
@@ -35,6 +35,8 @@ def checkpoint_fingerprint(processor):
         "input_token_limit": settings.INPUT_TOKEN_LIMIT,
         "versions": _stage_versions(),
     }
+    if pdf_converter_version is not None:
+        key["pdf_converter_version"] = pdf_converter_version
     return sha256(json.dumps(key, sort_keys=True, cls=DjangoJSONEncoder).encode()).hexdigest()
 
 

@@ -16,6 +16,7 @@ from stixify.web import models
 from stixify.web.models import File, Job
 from stixify.web.values.values import collect_object_values, replace_object_values
 from stixify.worker import pdf_converter, reprocess_checkpoint
+from stixify.worker.pdf_fallback_budget import PDFConversionBudgetExceeded
 from stixify.worker.upload_lock import upload_lock
 
 
@@ -78,6 +79,16 @@ def _reprocess_checkpoints_enabled(file):
     return bool(identity and label and file.identity_id == identity and label in file.labels)
 
 
+def _use_local_pdf(file, profile):
+    if file.mode != "pdf" or str(profile.id) not in settings.LOCAL_PDF_PROFILE_IDS:
+        return False
+    identity = settings.LOCAL_PDF_PILOT_IDENTITY
+    label = settings.LOCAL_PDF_PILOT_LABEL
+    if not identity and not label:
+        return True
+    return bool(identity and label and file.identity_id == identity and label in file.labels)
+
+
 def _process_file(processor, job, file):
     profile = processor.profile
     fingerprint = None
@@ -93,6 +104,7 @@ def _process_file(processor, job, file):
         with _time_stage(job.id, file.id, "bundle_from_saved_extraction"):
             processor.txt2stix(txt2stix_data)
     else:
+        local_pdf_enabled = _use_local_pdf(file, profile)
         markdown = extraction = None
         if (
             is_reprocess and _reprocess_checkpoints_enabled(file)
@@ -100,11 +112,24 @@ def _process_file(processor, job, file):
             and profile.ignore_image_refs
         ):
             with _time_stage(job.id, file.id, "load_checkpoint"):
-                fingerprint = reprocess_checkpoint.checkpoint_fingerprint(processor)
+                converter_version = None
+                if local_pdf_enabled:
+                    from stixify.worker.local_pdf import LOCAL_PDF_CHECKPOINT_VERSION
+
+                    converter_version = LOCAL_PDF_CHECKPOINT_VERSION
+                fingerprint = reprocess_checkpoint.checkpoint_fingerprint(
+                    processor, pdf_converter_version=converter_version,
+                )
                 markdown, extraction = reprocess_checkpoint.load_checkpoint(file, job, fingerprint)
         if markdown is None:
             with _time_stage(job.id, file.id, "file2txt"):
-                processor.file2txt()
+                if local_pdf_enabled:
+                    from stixify.worker.local_pdf import convert_opted_in_pdf
+
+                    backend = convert_opted_in_pdf(processor, job.id, file.id, settings.GOOGLE_VISION_API_KEY)
+                    logging.info("PDF conversion job=%s backend=%s", job.id, backend)
+                else:
+                    processor.file2txt()
             if fingerprint is not None:
                 reprocess_checkpoint.save_checkpoint(file, job, fingerprint, processor.output_md)
         else:
@@ -288,6 +313,8 @@ def process_post_impl(job_id, file_id=None, *args):
         job.extra = job.extra or {}
         if isinstance(e, ReportStageTimeout):
             job.extra.setdefault("failure", {"code": "stage_deadline_exceeded", "stage": e.stage})
+        elif isinstance(e, PDFConversionBudgetExceeded):
+            job.extra.setdefault("failure", {"code": "pdf_fallback_budget_exceeded", "stage": "file2txt"})
         else:
             job.extra.setdefault("failure", {"code": "file_processing_failed"})
         if detached_reprocess:
