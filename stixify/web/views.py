@@ -72,7 +72,8 @@ from dogesec_commons.utils import Pagination, Ordering
 from django_filters.rest_framework import DjangoFilterBackend, FilterSet, Filter
 import django_filters.rest_framework as filters
 from django_filters import fields as django_filters_fields
-from stixify.worker.tasks import new_task
+from kombu.exceptions import OperationalError
+from stixify.worker.tasks import QUEUE_UNAVAILABLE_ERROR, new_task
 from drf_spectacular.utils import extend_schema, extend_schema_view
 
 from drf_spectacular.views import SpectacularAPIView
@@ -354,7 +355,7 @@ class FileView(
     def perform_create(self, serializer):
         return super().perform_create(serializer)
 
-    @extend_schema(responses={201: JobSerializer}, request=FileSerializer)
+    @extend_schema(responses={201: JobSerializer, 503: OpenApiTypes.OBJECT}, request=FileSerializer)
     def create(self, request, *args, **kwargs):
         serializer = FileSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -365,7 +366,13 @@ class FileView(
             extra={"input_size_band": _input_size_band(temp_file.size)},
         )
         job_serializer = JobSerializer(job_instance, context={"request": request})
-        new_task(job_instance)
+        try:
+            new_task(job_instance)
+        except OperationalError:
+            return Response(
+                {"message": QUEUE_UNAVAILABLE_ERROR, "code": "job_queue_unavailable"},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         return Response(job_serializer.data, status=status.HTTP_201_CREATED)
 
     @transaction.atomic

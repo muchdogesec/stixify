@@ -23,6 +23,7 @@ TERMINAL_STATES = (
 )
 
 
+QUEUE_UNAVAILABLE_ERROR = "The job queue was unavailable. You can retry the report."
 QUEUE_TIMEOUT_ERROR = "Report processing did not start before its queue deadline. Submit the report again to retry."
 
 
@@ -106,7 +107,7 @@ def record_task_failure(args, kwargs, exception):
             error = "The worker stopped before the report finished. You can retry the report."
             failure = {"code": "worker_lost"}
         elif isinstance(exception, OperationalError):
-            error = "The job queue was unavailable. You can retry the report."
+            error = QUEUE_UNAVAILABLE_ERROR
             failure = {"code": "job_queue_unavailable"}
         else:
             error = f"task failed: {str(exception) or type(exception).__name__}"

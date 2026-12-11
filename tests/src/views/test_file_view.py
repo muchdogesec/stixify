@@ -1,5 +1,6 @@
 import json
 import re
+import socket
 import uuid
 from stixify.web import models
 from stixify.classifier.models import DocumentEmbedding
@@ -14,6 +15,8 @@ from datetime import timedelta
 from django.utils import timezone
 from stixify.web.md_helper import MarkdownImageReplacer
 from tests.utils import Transport
+from celery import Celery
+from stixify.worker import tasks
 
 
 @pytest.mark.django_db
@@ -44,6 +47,39 @@ def test_create(client, stixifier_profile, api_schema, identity):
         assert file.file.read() == b"file content"
         resp.wsgi_request.FILES.clear()
         api_schema['/api/v1/files/']['POST'].validate_response(Transport.get_st_response(resp))
+
+
+@pytest.mark.django_db
+def test_create_returns_service_unavailable_when_broker_is_offline(
+    client, stixifier_profile, identity, monkeypatch,
+):
+    with socket.socket() as unavailable_broker:
+        unavailable_broker.bind(("127.0.0.1", 0))
+        broker_url = f"redis://127.0.0.1:{unavailable_broker.getsockname()[1]}/0"
+        monkeypatch.setenv("CELERY_BROKER_URL", broker_url)
+        # The full suite may already have a working connection in its producer pool.
+        with Celery("upload-broker-outage", broker=broker_url, set_as_current=False) as app:
+            @app.task(shared=False)
+            def report_task(*args):
+                return None
+
+            monkeypatch.setattr(tasks, "process_post", report_task)
+            response = client.post("/api/v1/files/", data={
+                "file": SimpleUploadedFile("report.md", b"# Report"),
+                "profile_id": stixifier_profile.id,
+                "identity_id": identity.id,
+                "mode": "md",
+                "name": "Broker outage test",
+            })
+
+    assert response.status_code == 503, response.content
+    assert response.data["code"] == "job_queue_unavailable"
+    job = models.Job.objects.get()
+    assert job.state == models.JobState.FAILED
+    assert job.extra["failure"] == {"code": response.data["code"]}
+    assert job.error == response.data["message"]
+    assert job.completion_time is not None
+    assert job.file_id is None
 
 
 @pytest.mark.parametrize(("size_bytes", "band"), [
