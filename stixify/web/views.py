@@ -139,6 +139,15 @@ ATTACK_DOMAINS = ["ics", "mobile", "enterprise"]
 
 
 # Create your views here.
+def _input_size_band(size_bytes):
+    mib = 1024 * 1024
+    if size_bytes < mib:
+        return "under-1-mib"
+    if size_bytes <= 10 * mib:
+        return "1-to-10-mib"
+    return "over-10-mib"
+
+
 @extend_schema_view(
     list=extend_schema(
         summary="Search and retrieve a list of uploaded Files",
@@ -351,7 +360,10 @@ class FileView(
         serializer.is_valid(raise_exception=True)
         temp_file = request.FILES["file"]
         file_instance = serializer.save(mimetype=temp_file.content_type)
-        job_instance = Job.objects.create(file=file_instance)
+        job_instance = Job.objects.create(
+            file=file_instance,
+            extra={"input_size_band": _input_size_band(temp_file.size)},
+        )
         job_serializer = JobSerializer(job_instance, context={"request": request})
         new_task(job_instance)
         return Response(job_serializer.data, status=status.HTTP_201_CREATED)
