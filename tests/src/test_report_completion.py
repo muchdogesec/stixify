@@ -7,7 +7,7 @@ from kombu.exceptions import OperationalError
 import pytest
 from requests import ReadTimeout
 
-from stixify.web.models import Job, JobState, JobType
+from stixify.web.models import File, Job, JobState, JobType
 from stixify.worker import report_completion, tasks
 
 
@@ -20,9 +20,12 @@ def configured_notice(settings):
 @pytest.mark.django_db
 @pytest.mark.parametrize("error", [None, "Test processing failure"])
 def test_report_notice_only_runs_after_terminal_commit(
-    configured_notice, monkeypatch, django_capture_on_commit_callbacks, error,
+    configured_notice, settings, identity, stixifier_profile, monkeypatch,
+    django_capture_on_commit_callbacks, error,
 ):
-    file_id = str(uuid4())
+    settings.CORE_REPORT_COMPLETION_IDENTITIES = {identity.pk}
+    file = File.objects.create(identity=identity, profile=stixifier_profile)
+    file_id = str(file.pk)
     job = Job.objects.create(type=JobType.REPROCESS_FILES, extra={"file_ids": [file_id]})
 
     def inspect_notice(job_id, report_id):
@@ -57,6 +60,33 @@ def test_disabled_and_non_report_jobs_do_not_schedule_notices(
     with django_capture_on_commit_callbacks(execute=True):
         tasks.finish_job(job.pk)
     schedule.assert_not_called()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("scope", ["empty", "other_team", "matching_team"])
+def test_import_notice_is_scoped_to_allowlisted_identity(
+    configured_notice, settings, identity, stixifier_profile, monkeypatch,
+    django_capture_on_commit_callbacks, scope,
+):
+    scope_by_case = {
+        "empty": set(),
+        "other_team": {f"identity--{uuid4()}"},
+        "matching_team": {identity.pk},
+    }
+    settings.CORE_REPORT_COMPLETION_IDENTITIES = scope_by_case[scope]
+    file = File.objects.create(identity=identity, profile=stixifier_profile)
+    job = Job.objects.create(file=file)
+    schedule = Mock()
+    monkeypatch.setattr(tasks, "schedule_hosted_completion", schedule)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        tasks.finish_job(job.pk)
+
+    assert Job.objects.get(pk=job.pk).state == JobState.COMPLETED
+    if scope == "matching_team":
+        schedule.assert_called_once_with(str(job.pk), f"report--{file.pk}")
+    else:
+        schedule.assert_not_called()
 
 
 def test_completion_notice_uses_bounded_authenticated_post(configured_notice, monkeypatch):

@@ -293,3 +293,8 @@ REPROCESS_STAGE_CHECKPOINTS = os.getenv("REPROCESS_STAGE_CHECKPOINTS", "false").
 
 CORE_REPORT_COMPLETION_BASE_URL = os.getenv("CORE_REPORT_COMPLETION_BASE_URL", "").rstrip("/")
 CORE_REPORT_COMPLETION_TOKEN = os.getenv("CORE_REPORT_COMPLETION_TOKEN", "")
+CORE_REPORT_COMPLETION_IDENTITIES = frozenset(
+    identity.strip()
+    for identity in os.getenv("CORE_REPORT_COMPLETION_IDENTITIES", "").split(",")
+    if identity.strip()
+)
