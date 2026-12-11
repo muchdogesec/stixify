@@ -25,6 +25,11 @@ TABLE_HEADING = re.compile(r"^\s*(?:table|tab\.)\s+[a-z]?\d+\b", re.IGNORECASE |
 CRITICAL_TOKEN = re.compile(
     r"\b(?:cve-\d{4}-\d{4,}|[a-f\d]{32,64}|(?:\d{1,3}\.){3}\d{1,3})\b", re.IGNORECASE,
 )
+HTTP_URL = re.compile(r"""\bhttps?://[^\s<>"'\[\]()]+""", re.IGNORECASE)
+
+
+def _urls(text):
+    return {url.rstrip(".,;:!?") for url in HTTP_URL.findall(text)}
 
 
 def _words(text):
@@ -40,7 +45,10 @@ def _is_readable(reference, candidate):
         return False
     critical = {match.casefold() for match in CRITICAL_TOKEN.findall(reference)}
     kept = {match.casefold() for match in CRITICAL_TOKEN.findall(candidate)}
-    return critical <= kept and (expected & actual).total() / expected.total() >= 0.80
+    return (
+        critical <= kept and _urls(reference) <= _urls(candidate)
+        and (expected & actual).total() / expected.total() >= 0.80
+    )
 
 
 def _has_repeated_horizontal_rules(page):

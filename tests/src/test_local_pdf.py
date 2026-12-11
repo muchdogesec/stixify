@@ -21,6 +21,13 @@ def test_local_readability_allows_formatting_but_rejects_lost_indicator():
     assert not _is_readable(source, "")
 
 
+def test_local_readability_preserves_http_url_paths_and_queries():
+    source = "See https://example.test/Report?a=1&b=2. The report contains the full technical details."
+    assert _is_readable(source, source.replace("https://example.test/Report?a=1&b=2.", "<https://example.test/Report?a=1&b=2>."))
+    assert not _is_readable(source, source.replace("/Report", "/report"))
+    assert not _is_readable(source, source.replace("&b=2", ""))
+
+
 @pytest.mark.django_db
 def test_fallback_refuses_duplicate_and_enforces_per_job_limit(settings):
     settings.LOCAL_PDF_FALLBACK_PAGES_PER_JOB = 5
