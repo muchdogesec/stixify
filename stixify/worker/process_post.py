@@ -10,6 +10,7 @@ from django.db import transaction
 from django.utils import timezone
 from dogesec_commons.stixifier.models import Profile
 from dogesec_commons.stixifier.stixifier import ReportProperties, StixifyProcessor
+from file2txt.parsers.marker_file_parser import MarkerAPIError
 from openai import NotFoundError
 from txt2stix.ai_extractor.usage import collect_provider_usage
 from txt2stix.utils import Txt2StixData
@@ -18,7 +19,7 @@ from stixify.web import models
 from stixify.web.models import File, Job
 from stixify.web.values.values import collect_object_values, replace_object_values
 from stixify.worker import pdf_converter, reprocess_checkpoint
-from stixify.worker.pdf_fallback_budget import PDFConversionBudgetExceeded
+from stixify.worker.pdf_fallback_budget import PDFConversionBudgetExceeded, PDFProviderBillingLimit
 from stixify.worker.upload_lock import upload_lock
 
 
@@ -177,7 +178,12 @@ def _process_file(processor, job, file):
                     backend = convert_opted_in_pdf(processor, job.id, file.id, settings.GOOGLE_VISION_API_KEY)
                     logging.info("PDF conversion job=%s backend=%s", job.id, backend)
                 else:
-                    processor.file2txt()
+                    try:
+                        processor.file2txt()
+                    except MarkerAPIError as exc:
+                        if file.mode == "pdf" and str(exc).startswith("HTTP 402:"):
+                            raise PDFProviderBillingLimit() from None
+                        raise
             if fingerprint is not None:
                 reprocess_checkpoint.save_checkpoint(file, job, fingerprint, processor.output_md)
         else:
@@ -363,6 +369,8 @@ def process_post_impl(job_id, file_id=None, *args):
             job.extra.setdefault("failure", {"code": "stage_deadline_exceeded", "stage": e.stage})
         elif isinstance(e, ReportModelUnavailable):
             job.extra.setdefault("failure", {"code": "model_unavailable", "stage": "txt2stix"})
+        elif isinstance(e, PDFProviderBillingLimit):
+            job.extra.setdefault("failure", {"code": "pdf_provider_billing_limit", "stage": "file2txt"})
         elif isinstance(e, PDFConversionBudgetExceeded):
             job.extra.setdefault("failure", {"code": "pdf_fallback_budget_exceeded", "stage": "file2txt"})
         else:

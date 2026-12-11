@@ -970,3 +970,29 @@ def test_tracks_provider_usage_across_successful_and_failed_extraction(monkeypat
             "responses_with_cached_tokens": 1,
         }],
     }
+
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("use_local", [False, True])
+def test_pdf_provider_billing_limit_records_safe_terminal_failure(stixify_job, settings, use_local):
+    from file2txt.parsers.marker_file_parser import MarkerAPIError
+    from stixify.worker.pdf_fallback_budget import PDFProviderBillingLimit
+
+    report = stixify_job.file
+    report.mode = "pdf"
+    report.save(update_fields=["mode"])
+    settings.LOCAL_PDF_PROFILE_IDS = {str(report.profile_id)} if use_local else set()
+    with (
+        patch("stixify.worker.process_post.StixifyProcessor") as processor,
+        patch("stixify.worker.local_pdf.convert_opted_in_pdf", side_effect=PDFProviderBillingLimit()),
+    ):
+        processor.return_value.profile = report.profile
+        processor.return_value.file2txt.side_effect = MarkerAPIError("HTTP 402: raw provider error")
+        process_post.si(stixify_job.id).delay()
+
+    stixify_job.refresh_from_db()
+    assert stixify_job.state == models.JobState.FAILED
+    assert stixify_job.extra["failure"] == {"code": "pdf_provider_billing_limit", "stage": "file2txt"}
+    assert "provider budget" in stixify_job.error
+    assert "raw provider error" not in stixify_job.error
