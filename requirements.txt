@@ -142,7 +142,7 @@ drf-spectacular==0.29.0
     # via
     #   -r requirements.in
     #   dogesec-commons
-file2txt==1.1.2
+file2txt @ https://files.pythonhosted.org/packages/dc/73/a1e08c40171fa127901738199aa14d91339bd1c0de1eb7d41326f073f206/file2txt-1.1.2-py3-none-any.whl#sha256=71935d8c54dad7b079c412df25e5258f07dee0ad88cb98cf76f537551f532d31
     # via
     #   -r requirements.in
     #   dogesec-commons
