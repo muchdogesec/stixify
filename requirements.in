@@ -17,7 +17,7 @@ xlrd>=2.0.2
 playwright==1.58.0
 
 ## dogesec
-file2txt>=1.1.1
+file2txt>=1.1.2
 txt2stix[llms]>=1.8.19
 dogesec_commons[stixifier]>=1.5.8
 stix2arango>=2.0.3
