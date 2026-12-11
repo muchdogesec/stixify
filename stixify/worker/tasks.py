@@ -203,24 +203,30 @@ def sweep_reprocess_checkpoints():
     delete_expired_checkpoints()
 
 
-def _report_import_queue_cutoff():
+def _report_import_queue_cutoff(now):
     seconds = settings.REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS
-    return timezone.now() - timedelta(seconds=seconds) if seconds else None
+    return now - timedelta(seconds=seconds) if seconds else None
 
 
-def claim_report_import(job):
-    cutoff = _report_import_queue_cutoff()
+def claim_report_import(job, worker_started):
+    cutoff = _report_import_queue_cutoff(worker_started)
     if cutoff is not None and job.run_datetime <= cutoff:
         finish_job(job.pk, QUEUE_TIMEOUT_ERROR, pending_only=True)
         return False
-    return bool(Job.objects.filter(pk=job.pk, state=models.JobState.PENDING).update(
-        state=models.JobState.PROCESSING,
-    ))
+    extra = dict(job.extra or {})
+    extra.setdefault("worker_started_at", worker_started.isoformat())
+    if not Job.objects.filter(pk=job.pk, state=models.JobState.PENDING).update(
+        state=models.JobState.PROCESSING, extra=extra,
+    ):
+        return False
+    job.state = models.JobState.PROCESSING
+    job.extra = extra
+    return True
 
 
 @shared_task
 def expire_pending_report_imports():
-    cutoff = _report_import_queue_cutoff()
+    cutoff = _report_import_queue_cutoff(timezone.now())
     if cutoff is None:
         return
     expired = Job.objects.filter(

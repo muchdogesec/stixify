@@ -223,7 +223,7 @@ def test_worker_claim_and_pending_expiry_are_mutually_exclusive(settings):
     def claim():
         try:
             barrier.wait(timeout=5)
-            return tasks.claim_report_import(job)
+            return tasks.claim_report_import(job, tasks.timezone.now())
         finally:
             connections.close_all()
 
@@ -243,3 +243,39 @@ def test_worker_claim_and_pending_expiry_are_mutually_exclusive(settings):
     job.refresh_from_db()
     assert job.state == (models.JobState.PROCESSING if was_claimed else models.JobState.FAILED)
     assert bool(job.completion_time) is not was_claimed
+    assert ("worker_started_at" in (job.extra or {})) is was_claimed
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("job_type", [models.JobType.IMPORT_FILE, models.JobType.REPROCESS_FILES])
+def test_unavailable_broker_finishes_job_without_worker_start(stixify_job, monkeypatch, job_type):
+    from socket import socket
+
+    from celery import Celery
+    from kombu.exceptions import OperationalError
+
+    stixify_job.type = job_type
+    stixify_job.save(update_fields=["type"])
+    with socket() as refused:
+        refused.bind(("127.0.0.1", 0))
+        broker = f"redis://127.0.0.1:{refused.getsockname()[1]}/0"
+        monkeypatch.setenv("CELERY_BROKER_URL", broker)
+        # Use a fresh producer pool. Earlier prefork tests opened a good
+        # Redis connection that must not satisfy this failure probe.
+        with Celery("broker-outage-test", broker=broker, set_as_current=False) as isolated_app:
+            @isolated_app.task(shared=False)
+            def report_task(*args):
+                return None
+
+            monkeypatch.setattr(tasks, "process_post", report_task)
+            with pytest.raises(OperationalError):
+                tasks.new_task(stixify_job)
+
+    stixify_job.refresh_from_db()
+    assert stixify_job.state == models.JobState.FAILED
+    assert stixify_job.completion_time is not None
+    assert "worker_started_at" not in (stixify_job.extra or {})
+    if job_type == models.JobType.REPROCESS_FILES:
+        assert stixify_job.file_id is not None
+    else:
+        assert stixify_job.file_id is None
