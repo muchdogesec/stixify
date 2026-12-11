@@ -89,6 +89,7 @@ def test_process_post_job__fails(stixify_job, error):
         assert stixify_job.error == "failed to process file" + (f": {error}" if error else "")
         assert stixify_job.state == models.JobState.FAILED
         assert stixify_job.completion_time is not None
+        assert stixify_job.extra["failure"] == {"code": "file_processing_failed"}
         assert datetime.fromisoformat(stixify_job.extra["worker_started_at"]) <= stixify_job.completion_time
 
 
