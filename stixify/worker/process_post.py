@@ -2,6 +2,7 @@ import logging
 from contextlib import contextmanager
 from time import monotonic
 
+from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.files.base import File as DjangoFile
@@ -25,6 +26,10 @@ def _time_stage(job_id, file_id, stage):
     try:
         yield
         succeeded = True
+    except SoftTimeLimitExceeded as exc:
+        raise TimeoutError(
+            f"Report processing exceeded its deadline during {stage}. You can retry the report."
+        ) from exc
     finally:
         logging.info(
             "Job %s file %s stage=%s elapsed_seconds=%.3f succeeded=%s",

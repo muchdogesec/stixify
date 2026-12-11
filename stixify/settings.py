@@ -288,3 +288,10 @@ LOCAL_PDF_PROFILE_IDS = frozenset(
 )
 LOCAL_PDF_FALLBACK_PAGES_PER_DAY = int(os.getenv("LOCAL_PDF_FALLBACK_PAGES_PER_DAY", "0"))
 LOCAL_PDF_FALLBACK_PAGES_PER_JOB = int(os.getenv("LOCAL_PDF_FALLBACK_PAGES_PER_JOB", "0"))
+
+
+# Apply these limits per file, including each file in a reprocess chain.
+REPORT_TASK_TIMEOUT_SECONDS = int(os.getenv("REPORT_TASK_TIMEOUT_SECONDS", "0"))
+REPORT_TASK_TIMEOUT_GRACE_SECONDS = int(os.getenv("REPORT_TASK_TIMEOUT_GRACE_SECONDS", "30"))
+if REPORT_TASK_TIMEOUT_SECONDS < 0 or REPORT_TASK_TIMEOUT_GRACE_SECONDS <= 0:
+    raise ValueError("Report deadline must be nonnegative and its grace period must be positive")
