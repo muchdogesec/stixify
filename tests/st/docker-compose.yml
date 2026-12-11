@@ -10,7 +10,7 @@ services:
       retries: 5
       timeout: 5s
   arangodb:
-    image: arangodb:3.12.12@sha256:ae1ce5af4783e008d359daaa963559aa4e32a5bd9ea54e2304f5b3adbc88c4aa
+    image: public.ecr.aws/docker/library/arangodb:3.12.12@sha256:ae1ce5af4783e008d359daaa963559aa4e32a5bd9ea54e2304f5b3adbc88c4aa
     environment:
       ARANGO_ROOT_PASSWORD: ${ARANGODB_PASSWORD}
     ports:
