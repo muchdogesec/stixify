@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from time import monotonic
 
 from django.conf import settings
+from django.core.files.base import ContentFile
 from django.core.files.base import File as DjangoFile
 from django.db import transaction
 from django.utils import timezone
@@ -56,7 +57,8 @@ def _process_file(processor, job, file):
     is_reprocess = job.type == models.JobType.REPROCESS_FILES
 
     if is_reprocess and skip_extraction:
-        processor.output_md = file.markdown_file.open().read().decode()
+        with file.markdown_file.open("rb") as markdown:
+            processor.output_md = markdown.read().decode()
         if not file.txt2stix_data:
             raise Exception("no existing extraction data to use for reprocess with skip_extraction=true")
         txt2stix_data = Txt2StixData.model_validate(file.txt2stix_data)
@@ -118,8 +120,17 @@ def process_post_impl(job_id, file_id=None, *args):
         ):
             processing_profile = Profile.objects.get(pk=job.extra["profile_id"])
         with _time_stage(job.id, file.id, "load_input"):
+            reuse_extraction = (
+                job.type == models.JobType.REPROCESS_FILES
+                and bool((job.extra or {}).get("skip_extraction"))
+            )
+            # The processor materializes its input in the constructor. A graph-only
+            # replay consumes saved Markdown and extraction data instead.
+            input_file = (
+                ContentFile(b"", name="saved-extraction") if reuse_extraction else file.process_file
+            )
             processor = StixifyProcessor(
-                file.process_file,
+                input_file,
                 processing_profile,
                 job_id=job.id,
                 file2txt_mode=file.process_mode,
