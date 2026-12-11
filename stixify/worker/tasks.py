@@ -1,6 +1,7 @@
 import logging
 import uuid
 from billiard.einfo import ExceptionWithTraceback
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from stixify.web.models import Job
@@ -96,13 +97,13 @@ class JobTask(Task):
 
 
 def new_task(job: Job):
-    if job.type == models.JobType.REPROCESS_FILES and (job.extra or {}).get("file_ids"):
-        task = chain(
-            *[
-                process_post.si(job.id, file_id)
-                for file_id in job.extra["file_ids"]
-            ],
-        )
+    file_ids = (job.extra or {}).get("file_ids") if job.type == models.JobType.REPROCESS_FILES else None
+    if file_ids:
+        steps = [process_post.si(job.id, file_id) for file_id in file_ids]
+        if settings.BULK_REPROCESS_QUEUE and len(file_ids) > 1:
+            for step in steps:
+                step.set(queue=settings.BULK_REPROCESS_QUEUE)
+        task = chain(*steps)
     else:
         task = process_post.si(job.id)
     try:

@@ -726,3 +726,23 @@ def test_object_value_replacement_rolls_back_on_insert_failure(stixify_file):
         replace_object_values(stixify_file, {replacement["stix_id"]: replacement})
 
     assert stixify_file.object_values.get().pk == original.pk
+
+
+@pytest.mark.parametrize("file_count,queue_name,expected", [
+    (1, "bulk-test", None),
+    (2, "", None),
+    (2, "bulk-test", "bulk-test"),
+])
+def test_bulk_routing_sets_queue_on_every_chain_step(settings, file_count, queue_name, expected):
+    from types import SimpleNamespace
+
+    ids = [str(uuid.uuid4()) for _ in range(file_count)]
+    job = SimpleNamespace(
+        id=uuid.uuid4(), type=models.JobType.REPROCESS_FILES, extra={"file_ids": ids},
+    )
+    settings.BULK_REPROCESS_QUEUE = queue_name
+    with patch("stixify.worker.tasks.chain") as make_chain:
+        new_task(job)
+    steps = make_chain.call_args.args
+    assert [step.args for step in steps] == [(job.id, file_id) for file_id in ids]
+    assert [step.options.get("queue") for step in steps] == [expected] * file_count
