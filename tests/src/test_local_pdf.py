@@ -260,3 +260,39 @@ def test_unreadable_pdf_fails_before_paid_conversion(tmp_path, monkeypatch, prot
         local_pdf.convert_opted_in_pdf(Mock(filename=source), uuid4(), uuid4(), None)
 
     paid.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_enabling_pdf_pilot_invalidates_legacy_conversion_checkpoint(stixify_file, tmp_path, settings, monkeypatch):
+    from unittest.mock import Mock
+
+    from stixify.web.models import JobState, JobType
+    from stixify.worker import local_pdf, reprocess_checkpoint
+    from stixify.worker.process_post import _process_file
+    from txt2stix.utils import Txt2StixData
+
+    source = tmp_path / "same.pdf"
+    source.write_bytes(b"%PDF-test")
+    profile = stixify_file.profile
+    profile.ignore_image_refs = True
+    profile.ignore_link_refs = True
+    stixify_file.mode = "pdf"
+    settings.REPROCESS_STAGE_CHECKPOINTS = True
+    settings.LOCAL_PDF_PROFILE_IDS = {str(profile.id)}
+    processor = Mock(
+        filename=source, profile=profile, file2txt_mode="pdf",
+        output_md="Local conversion", txt2stix_data=Txt2StixData.model_validate({}),
+    )
+    previous = Job.objects.create(file=stixify_file, type=JobType.REPROCESS_FILES, state=JobState.FAILED)
+    legacy_fingerprint = reprocess_checkpoint.checkpoint_fingerprint(processor)
+    reprocess_checkpoint.save_checkpoint(stixify_file, previous, legacy_fingerprint, "Saved legacy conversion")
+    retry = Job.objects.create(file=stixify_file, type=JobType.REPROCESS_FILES)
+    local_convert = Mock(return_value="kreuzberg-test")
+    monkeypatch.setattr(local_pdf, "convert_opted_in_pdf", local_convert)
+
+    new_fingerprint = _process_file(processor, retry, stixify_file)
+
+    assert new_fingerprint != legacy_fingerprint
+    local_convert.assert_called_once()
+    processor.file2txt.assert_not_called()
+    assert reprocess_checkpoint.load_checkpoint(stixify_file, retry, new_fingerprint)[0] == "Local conversion"

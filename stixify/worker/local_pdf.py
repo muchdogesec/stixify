@@ -16,6 +16,7 @@ from file2txt.parsers.marker_file_parser import MarkerAPIError, MarkerPdfFilePar
 from .pdf_fallback_budget import reconcile_pdf_fallback, reserve_pdf_fallback
 
 
+LOCAL_PDF_CHECKPOINT_VERSION = "kreuzberg-4.10.4+datalab-fast-subset-v1"
 DATALAB_CONVERT = "https://www.datalab.to/api/v1/convert"
 MAX_LOCAL_BYTES = 16 * 1024 * 1024
 LOCAL_CHUNK_PAGES = 48

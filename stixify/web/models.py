@@ -324,6 +324,14 @@ class Job(models.Model):
     def profile(self):
         return self.file.profile
 
+class ReprocessCheckpoint(models.Model):
+    file = models.OneToOneField(File, on_delete=models.CASCADE, primary_key=True)
+    job = models.ForeignKey(Job, on_delete=models.CASCADE)
+    fingerprint = models.CharField(max_length=64)
+    payload = models.TextField()
+    updated_at = models.DateTimeField(auto_now=True, db_index=True)
+
+
 DEFAULT_DT = datetime(1970, 1, 1, tzinfo=UTC)
 
 class ObjectValue(models.Model):

@@ -3,7 +3,7 @@ import django.db.models.deletion
 
 
 class Migration(migrations.Migration):
-    dependencies = [("stixify_core", "0030_objectvalue_canonical_stix_idx")]
+    dependencies = [("stixify_core", "0031_reprocesscheckpoint")]
 
     operations = [
         migrations.CreateModel(
