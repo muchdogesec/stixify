@@ -612,7 +612,7 @@ tqdm==4.67.3
     #   transformers
 transformers==4.57.6
     # via llama-index-llms-openai-like
-txt2stix[llms] @ https://files.pythonhosted.org/packages/88/f6/c0689e1f029fc25972707812c0f504135fe9186d7bfd0b4c1185021805df/txt2stix-1.8.20-py3-none-any.whl#sha256=ee793b0550cdb8f15b48a26fc3abe3c61c6eb75af8262cdc5673b777374d1b8c
+txt2stix[llms] @ https://files.pythonhosted.org/packages/ad/ea/d64552f883b78cfbbf215fd03f6716bd49b3ea2cf3efbd093b81c351d609/txt2stix-1.8.22-py3-none-any.whl#sha256=e01caaff612412606227db75495dcfc23cdf1703326f1475234a15095cebd498
     # via
     #   -r requirements.in
     #   dogesec-commons

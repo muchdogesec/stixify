@@ -11,6 +11,7 @@ from django.utils import timezone
 from dogesec_commons.stixifier.models import Profile
 from dogesec_commons.stixifier.stixifier import ReportProperties, StixifyProcessor
 from openai import NotFoundError
+from txt2stix.ai_extractor.usage import collect_provider_usage
 from txt2stix.utils import Txt2StixData
 
 from stixify.web import models
@@ -99,6 +100,43 @@ def _use_local_pdf(file, profile):
     return bool(identity and label and file.identity_id == identity and label in file.labels)
 
 
+@contextmanager
+def _track_extraction_usage(job):
+    totals = {}
+
+    def record(usage):
+        key = (usage["provider"], usage["model"])
+        total = totals.setdefault(key, {
+            "provider": key[0], "model": key[1], "responses": 0,
+            "input_tokens": 0, "output_tokens": 0,
+            "cached_input_tokens": 0, "responses_with_cached_tokens": 0,
+        })
+        total["responses"] += 1
+        total["input_tokens"] += usage["input_tokens"]
+        total["output_tokens"] += usage["output_tokens"]
+        if "cached_input_tokens" in usage:
+            total["cached_input_tokens"] += usage["cached_input_tokens"]
+            total["responses_with_cached_tokens"] += 1
+
+    try:
+        with collect_provider_usage(record):
+            yield
+    finally:
+        if totals:
+            job.extra = job.extra or {}
+            previous = {
+                (item["provider"], item["model"]): item
+                for item in job.extra.get("extraction_provider_usage", [])
+            }
+            for key, total in totals.items():
+                if key in previous:
+                    for field in ("responses", "input_tokens", "output_tokens",
+                                  "cached_input_tokens", "responses_with_cached_tokens"):
+                        total[field] += previous[key][field]
+                previous[key] = total
+            job.extra["extraction_provider_usage"] = list(previous.values())
+
+
 def _process_file(processor, job, file):
     profile = processor.profile
     fingerprint = None
@@ -145,7 +183,7 @@ def _process_file(processor, job, file):
         else:
             processor.output_md = markdown
         if extraction is None:
-            with _time_stage(job.id, file.id, "txt2stix"):
+            with _time_stage(job.id, file.id, "txt2stix"), _track_extraction_usage(job):
                 processor.txt2stix()
         else:
             with _time_stage(job.id, file.id, "bundle_from_checkpoint"):
