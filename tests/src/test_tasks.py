@@ -48,7 +48,8 @@ def test_worker_loss_records_failure(stixify_job, wrapped):
     stixify_job.refresh_from_db()
     assert stixify_job.state == models.JobState.FAILED
     assert stixify_job.completion_time is not None
-    assert "worker exited unexpectedly" in stixify_job.error
+    assert stixify_job.error == "The worker stopped before the report finished. You can retry the report."
+    assert stixify_job.extra["failure"] == {"code": "worker_lost"}
 
 
 @pytest.mark.django_db
@@ -169,6 +170,10 @@ def test_prefork_deadline_finishes_report_job(stixify_job, monkeypatch, soft_lim
     assert stixify_job.state == models.JobState.FAILED
     assert stixify_job.completion_time is not None
     assert expected in stixify_job.error
+    assert stixify_job.extra["failure"] == (
+        {"code": "stage_deadline_exceeded", "stage": "file2txt"}
+        if soft_limit else {"code": "worker_deadline_exceeded"}
+    )
 
 
 @pytest.mark.django_db(transaction=True)
@@ -200,6 +205,8 @@ def test_unavailable_broker_finishes_job_without_worker_start(stixify_job, monke
     assert stixify_job.state == models.JobState.FAILED
     assert stixify_job.completion_time is not None
     assert "worker_started_at" not in (stixify_job.extra or {})
+    assert stixify_job.extra["failure"] == {"code": "job_queue_unavailable"}
+    assert stixify_job.error == "The job queue was unavailable. You can retry the report."
     if job_type == models.JobType.REPROCESS_FILES:
         assert stixify_job.file_id is not None
     else:
