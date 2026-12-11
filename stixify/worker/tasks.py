@@ -9,9 +9,11 @@ from stixify.web import models
 from celery import Task, chain, shared_task, signals
 from celery.exceptions import TimeLimitExceeded, WorkerLostError
 from celery.worker.request import Request
+from kombu.exceptions import OperationalError
 from stixify.web.values.statistics import build_data_and_add_to_cache
 
 from stixify.worker import helpers
+from stixify.worker.report_completion import schedule_hosted_completion
 
 
 POLL_INTERVAL = 1
@@ -20,7 +22,7 @@ TERMINAL_STATES = (
 )
 
 
-def finish_job(job_id, error=None):
+def finish_job(job_id, error=None, *, failure=None):
     """Persist completion before attempting cleanup of external resources."""
     with transaction.atomic():
         job = Job.objects.select_for_update().get(pk=job_id)
@@ -28,6 +30,9 @@ def finish_job(job_id, error=None):
             return
         if error:
             job.error = job.error or error
+        if failure:
+            job.extra = job.extra or {}
+            job.extra.setdefault("failure", failure)
         if job.type == models.JobType.REPROCESS_FILES and (job.extra or {}).get("progress"):
             progress = job.extra["progress"]
             progress["current_file_id"] = None
@@ -46,6 +51,27 @@ def finish_job(job_id, error=None):
         job.state = models.JobState.FAILED if job.error else models.JobState.COMPLETED
         job.completion_time = timezone.now()
         job.save(update_fields=["state", "error", "extra", "completion_time"])
+        if (
+            job.type in (models.JobType.IMPORT_FILE, models.JobType.REPROCESS_FILES)
+            and settings.CORE_REPORT_COMPLETION_BASE_URL
+            and settings.CORE_REPORT_COMPLETION_TOKEN
+            and settings.CORE_REPORT_COMPLETION_IDENTITIES
+        ):
+            file_id = job.file_id
+            if job.type == models.JobType.REPROCESS_FILES and file_id is None:
+                files = (job.extra or {}).get("file_ids", [])
+                if len(files) == 1:
+                    file_id = files[0]
+            eligible_files = models.File.objects.filter(
+                pk=file_id, identity_id__in=settings.CORE_REPORT_COMPLETION_IDENTITIES,
+            )
+            if settings.CORE_REPORT_COMPLETION_LABEL:
+                eligible_files = eligible_files.filter(labels__contains=[settings.CORE_REPORT_COMPLETION_LABEL])
+            if file_id and eligible_files.exists():
+                visible_report = f"report--{file_id}" if job.state == models.JobState.COMPLETED else None
+                transaction.on_commit(
+                    lambda: schedule_hosted_completion(str(job.pk), visible_report), robust=True,
+                )
 
     if job.state == models.JobState.FAILED and job.type == models.JobType.IMPORT_FILE:
         try:
@@ -57,15 +83,29 @@ def finish_job(job_id, error=None):
 
 
 def record_task_failure(args, kwargs, exception):
+    from stixify.worker.process_post import ReportStageTimeout
+
     job_id = args[0] if args else (kwargs or {}).get("job_id")
     if job_id is None:
         return
     try:
         if isinstance(exception, TimeLimitExceeded):
             detail = f" ({exception.args[0]} seconds)" if exception.args else ""
-            finish_job(job_id, f"Report processing exceeded the worker deadline{detail}. You can retry the report.")
+            error = f"Report processing exceeded the worker deadline{detail}. You can retry the report."
+            failure = {"code": "worker_deadline_exceeded"}
+        elif isinstance(exception, ReportStageTimeout):
+            error = str(exception)
+            failure = {"code": "stage_deadline_exceeded", "stage": exception.stage}
+        elif isinstance(exception, WorkerLostError):
+            error = "The worker stopped before the report finished. You can retry the report."
+            failure = {"code": "worker_lost"}
+        elif isinstance(exception, OperationalError):
+            error = "The job queue was unavailable. You can retry the report."
+            failure = {"code": "job_queue_unavailable"}
         else:
-            finish_job(job_id, f"task failed: {str(exception) or type(exception).__name__}")
+            error = f"task failed: {str(exception) or type(exception).__name__}"
+            failure = {"code": "task_failed"}
+        finish_job(job_id, error, failure=failure)
     except Job.DoesNotExist:
         logging.warning("Job %s no longer exists", job_id)
     except Exception:

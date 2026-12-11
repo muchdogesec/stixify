@@ -19,8 +19,8 @@ playwright==1.58.0
 ## dogesec
 file2txt>=1.1.2
 txt2stix[llms]>=1.8.20
-dogesec_commons[stixifier]>=1.5.8
-stix2arango>=2.0.3
+dogesec_commons[stixifier]>=1.5.9
+stix2arango>=2.0.4
 
 
 ## llms
