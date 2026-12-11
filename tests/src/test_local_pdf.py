@@ -139,3 +139,27 @@ def test_partial_fast_conversion_preserves_local_pages(tmp_path, monkeypatch):
     assert api.post.call_args.kwargs["data"]["page_range"] == "1"
     reserve.assert_called_once_with(job_id, file_id, 1)
     reconcile.assert_called_once_with(job_id, file_id, 1)
+
+
+def test_large_document_keeps_source_page_positions_on_chunk_failure(tmp_path, monkeypatch):
+    from pypdf import PdfReader, PdfWriter
+    from stixify.worker import local_pdf
+
+    original = tmp_path / "source.pdf"
+    writer = PdfWriter()
+    for width in (110, 120, 130, 140, 150):
+        writer.add_blank_page(width=width, height=200)
+    writer.write(original)
+    monkeypatch.setattr(local_pdf, "LOCAL_CHUNK_PAGES", 2)
+
+    def convert(chunk, reference, timeout):
+        widths = [int(page.mediabox.width) for page in PdfReader(chunk).pages]
+        assert widths == [int(page.mediabox.width) for page in reference]
+        if widths == [130, 140]:
+            raise RuntimeError("local parser failed")
+        return [str(width) for width in widths]
+
+    monkeypatch.setattr(local_pdf, "_convert_local_chunk", convert)
+    assert local_pdf.local_pages(original, PdfReader(original).pages) == [
+        "110", "120", None, None, "150",
+    ]

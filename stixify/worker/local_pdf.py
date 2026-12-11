@@ -1,7 +1,9 @@
 """Opt-in PDF conversion. Legacy processors remain the default for other profiles."""
 from collections import Counter
+from pathlib import Path
 import logging
 import re
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
@@ -15,7 +17,9 @@ from .pdf_fallback_budget import reconcile_pdf_fallback, reserve_pdf_fallback
 
 DATALAB_CONVERT = "https://www.datalab.to/api/v1/convert"
 MAX_LOCAL_BYTES = 16 * 1024 * 1024
-MAX_LOCAL_PAGES = 75
+LOCAL_CHUNK_PAGES = 48
+MAX_LOCAL_PAGES = 600
+MAX_LOCAL_SECONDS = 60
 DATALAB_PAGE = re.compile(r"^\{(\d+)\}-{16,}[ \t]*$", re.MULTILINE)
 TABLE_HEADING = re.compile(r"^\s*(?:table|tab\.)\s+[a-z]?\d+\b", re.IGNORECASE | re.MULTILINE)
 CRITICAL_TOKEN = re.compile(
@@ -60,16 +64,13 @@ def _has_repeated_horizontal_rules(page):
     return False
 
 
-def local_pages(path, reference_pages):
+def _convert_local_chunk(path, reference_pages, timeout):
     from kreuzberg import ExtractionConfig, PageConfig, extract_file_sync
-
-    if len(reference_pages) > MAX_LOCAL_PAGES or path.stat().st_size > MAX_LOCAL_BYTES:
-        return None
     references = [page.extract_text() or "" for page in reference_pages]
     result = extract_file_sync(
         path, config=ExtractionConfig(
             output_format="markdown", disable_ocr=True, use_cache=False,
-            pages=PageConfig(extract_pages=True), extraction_timeout_secs=30,
+            pages=PageConfig(extract_pages=True), extraction_timeout_secs=timeout,
         ),
     )
     pages = {row["page_number"]: row["content"] for row in (result.pages or [])}
@@ -82,6 +83,40 @@ def local_pages(path, reference_pages):
         ) else None
         for index, (page, text) in enumerate(zip(reference_pages, references), start=1)
     ]
+
+
+def local_pages(path, reference_pages):
+    from pypdf import PdfWriter
+    from pypdf.errors import PdfReadError
+
+    page_count = len(reference_pages)
+    if page_count > MAX_LOCAL_PAGES or path.stat().st_size > MAX_LOCAL_BYTES:
+        return None
+    if page_count <= LOCAL_CHUNK_PAGES:
+        return _convert_local_chunk(path, reference_pages, MAX_LOCAL_SECONDS)
+
+    deadline = monotonic() + MAX_LOCAL_SECONDS
+    result = [None] * page_count
+    with TemporaryDirectory(prefix="stixify-pdf-chunk-") as directory:
+        chunk_path = Path(directory) / "chunk.pdf"
+        for start in range(0, page_count, LOCAL_CHUNK_PAGES):
+            remaining = int(deadline - monotonic())
+            if remaining <= 0:
+                break
+            stop = min(start + LOCAL_CHUNK_PAGES, page_count)
+            source_pages = reference_pages[start:stop]
+            try:
+                writer = PdfWriter()
+                for page in source_pages:
+                    writer.add_page(page, excluded_keys=("/Annots", "/B", "/StructParents"))
+                writer.write(chunk_path)
+                converted = _convert_local_chunk(chunk_path, source_pages, remaining)
+            except (ValueError, OSError, RuntimeError, PdfReadError) as exc:
+                logging.warning("Local PDF chunk could not be converted (%s)", type(exc).__name__)
+                continue
+            if converted is not None:
+                result[start:stop] = converted
+    return result
 
 
 def _split_fast_pages(markdown, page_indices, total_pages):
