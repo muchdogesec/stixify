@@ -13,7 +13,7 @@ from file2txt.converter import Fanger
 from file2txt.parsers.core import BaseParser
 from file2txt.parsers.marker_file_parser import MarkerAPIError, MarkerPdfFileParser, split_marker_pages
 
-from .pdf_fallback_budget import reconcile_pdf_fallback, reserve_pdf_fallback
+from .pdf_fallback_budget import PDFProviderBillingLimit, reconcile_pdf_fallback, reserve_pdf_fallback
 
 
 LOCAL_PDF_CHECKPOINT_VERSION = "kreuzberg-4.10.4+datalab-fast-subset-v2"
@@ -279,6 +279,8 @@ def convert_opted_in_pdf(processor, job_id, file_id, vision_key):
         try:
             output = parser.convert(processed_image_base_url=processor.processed_image_base_url)
         except requests.RequestException as exc:
+            if exc.response is not None and exc.response.status_code == 402:
+                raise PDFProviderBillingLimit() from None
             raise MarkerAPIError("The paid PDF conversion request failed") from exc
         for name, image in parser.images.items():
             buffer = BytesIO()

@@ -12,6 +12,11 @@ class PDFConversionBudgetExceeded(Exception):
     pass
 
 
+class PDFProviderBillingLimit(RuntimeError):
+    def __str__(self):
+        return "Paid PDF conversion has reached its provider budget. Retry later or contact support."
+
+
 @transaction.atomic
 def reserve_pdf_fallback(job_id, file_id, pages):
     if pages <= 0:
