@@ -301,6 +301,11 @@ REPORT_TASK_TIMEOUT_GRACE_SECONDS = int(os.getenv("REPORT_TASK_TIMEOUT_GRACE_SEC
 if REPORT_TASK_TIMEOUT_SECONDS < 0 or REPORT_TASK_TIMEOUT_GRACE_SECONDS <= 0:
     raise ValueError("Report deadline must be nonnegative and its grace period must be positive")
 
+# Give new uploads a deadline independently of replacements of existing reports.
+REPORT_IMPORT_TASK_TIMEOUT_SECONDS = int(os.getenv("REPORT_IMPORT_TASK_TIMEOUT_SECONDS", "0"))
+if REPORT_IMPORT_TASK_TIMEOUT_SECONDS < 0:
+    raise ValueError("Report import task deadline must be nonnegative")
+
 # Reuse stages from an interrupted reprocess with the same input and profile.
 REPROCESS_STAGE_CHECKPOINTS = os.getenv("REPROCESS_STAGE_CHECKPOINTS", "false").lower() == "true"
 REPROCESS_CHECKPOINT_PILOT_IDENTITY = os.getenv("REPROCESS_CHECKPOINT_PILOT_IDENTITY", "").strip()
