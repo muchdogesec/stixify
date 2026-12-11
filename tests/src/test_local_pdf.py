@@ -197,3 +197,12 @@ def test_pdf_dispatch_requires_profile_opt_in(settings, monkeypatch, mode, opt_i
     assert local.called == use_local
     assert processor.file2txt.called == (not use_local)
     processor.txt2stix.assert_called_once_with()
+
+
+def test_local_preview_normalizes_mapped_hyphens_and_rejects_unmapped_controls():
+    from stixify.worker.local_pdf import _normalize_pdf_text
+
+    source = "The state-sponsored incident references CVE-2025-12345."
+    assert _normalize_pdf_text("The state\x02sponsored incident references CVE\x022025-12345.") == source
+    assert not _is_readable(source, source + "\x00")
+    assert not _is_readable(source, source + "\x02")

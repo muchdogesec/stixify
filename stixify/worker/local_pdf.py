@@ -28,6 +28,15 @@ CRITICAL_TOKEN = re.compile(
 HTTP_URL = re.compile(r"""\bhttps?://[^\s<>"'\[\]()]+""", re.IGNORECASE)
 
 
+PDF_WORD_SEPARATOR = re.compile(r"(?<=\w)\x02(?=\w)")
+UNEXPECTED_PDF_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _normalize_pdf_text(text):
+    # Some embedded PDF fonts expose a visible word hyphen as U+0002.
+    return PDF_WORD_SEPARATOR.sub("-", text).replace("\r\n", "\n")
+
+
 def _urls(text):
     return {url.rstrip(".,;:!?") for url in HTTP_URL.findall(text)}
 
@@ -37,6 +46,8 @@ def _words(text):
 
 
 def _is_readable(reference, candidate):
+    if UNEXPECTED_PDF_CONTROL.search(candidate):
+        return False
     expected = _words(reference)
     if not expected:
         return not candidate.strip()
@@ -74,14 +85,17 @@ def _has_repeated_horizontal_rules(page):
 
 def _convert_local_chunk(path, reference_pages, timeout):
     from kreuzberg import ExtractionConfig, PageConfig, extract_file_sync
-    references = [page.extract_text() or "" for page in reference_pages]
+    references = [_normalize_pdf_text(page.extract_text() or "") for page in reference_pages]
     result = extract_file_sync(
         path, config=ExtractionConfig(
             output_format="markdown", disable_ocr=True, use_cache=False,
             pages=PageConfig(extract_pages=True), extraction_timeout_secs=timeout,
         ),
     )
-    pages = {row["page_number"]: row["content"] for row in (result.pages or [])}
+    pages = {
+        row["page_number"]: _normalize_pdf_text(row["content"])
+        for row in (result.pages or [])
+    }
     if set(pages) != set(range(1, len(references)+1)):
         return None
     return [
