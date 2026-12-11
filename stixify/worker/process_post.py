@@ -66,7 +66,7 @@ def _process_file(processor, job, file):
             processor.txt2stix(txt2stix_data)
     else:
         with _time_stage(job.id, file.id, "file2txt"):
-            if file.process_mode == "pdf" and str(processor.profile.id) in settings.LOCAL_PDF_PROFILE_IDS:
+            if file.mode == "pdf" and str(processor.profile.id) in settings.LOCAL_PDF_PROFILE_IDS:
                 from stixify.worker.local_pdf import convert_opted_in_pdf
 
                 backend = convert_opted_in_pdf(processor, job.id, file.id, settings.GOOGLE_VISION_API_KEY)
