@@ -1,3 +1,4 @@
+from unittest.mock import PropertyMock
 import io
 from pathlib import Path
 from unittest.mock import MagicMock, patch, call
@@ -227,9 +228,12 @@ def test_process_post_reprocess_skip_extraction_uses_existing_data(
         patch("stixify.worker.process_post.StixifyProcessor") as mock_stixify_processor_cls,
         patch("stixify.worker.process_post.pdf_converter.make_conversion") as mock_convert_pdf,
         patch.object(models.File, "create_embedding") as mock_create_embedding,
+        patch.object(models.File, "process_file", new_callable=PropertyMock) as open_original,
     ):
         mock_stixify_processor_cls.return_value = fake_stixifier_processor
         new_task(stixify_reprocess_job)
+        open_original.assert_not_called()
+        assert fake_stixifier_processor.output_md == "test content"
         fake_stixifier_processor.file2txt.assert_not_called()
         fake_stixifier_processor.txt2stix.assert_called_once()
         fake_stixifier_processor.write_bundle.assert_called_once()
