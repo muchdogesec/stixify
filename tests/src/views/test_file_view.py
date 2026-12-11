@@ -15,7 +15,8 @@ from datetime import timedelta
 from django.utils import timezone
 from stixify.web.md_helper import MarkdownImageReplacer
 from tests.utils import Transport
-from stixify.worker.celery import app
+from celery import Celery
+from stixify.worker import tasks
 
 
 @pytest.mark.django_db
@@ -54,16 +55,22 @@ def test_create_returns_service_unavailable_when_broker_is_offline(
 ):
     with socket.socket() as unavailable_broker:
         unavailable_broker.bind(("127.0.0.1", 0))
-        port = unavailable_broker.getsockname()[1]
-        monkeypatch.setenv("CELERY_BROKER_URL", f"redis://127.0.0.1:{port}/0")
-        monkeypatch.setitem(app.conf, "task_always_eager", False)
-        response = client.post("/api/v1/files/", data={
-            "file": SimpleUploadedFile("report.md", b"# Report"),
-            "profile_id": stixifier_profile.id,
-            "identity_id": identity.id,
-            "mode": "md",
-            "name": "Broker outage test",
-        })
+        broker_url = f"redis://127.0.0.1:{unavailable_broker.getsockname()[1]}/0"
+        monkeypatch.setenv("CELERY_BROKER_URL", broker_url)
+        # The full suite may already have a working connection in its producer pool.
+        with Celery("upload-broker-outage", broker=broker_url, set_as_current=False) as app:
+            @app.task(shared=False)
+            def report_task(*args):
+                return None
+
+            monkeypatch.setattr(tasks, "process_post", report_task)
+            response = client.post("/api/v1/files/", data={
+                "file": SimpleUploadedFile("report.md", b"# Report"),
+                "profile_id": stixifier_profile.id,
+                "identity_id": identity.id,
+                "mode": "md",
+                "name": "Broker outage test",
+            })
 
     assert response.status_code == 503, response.content
     assert response.data["code"] == "job_queue_unavailable"
