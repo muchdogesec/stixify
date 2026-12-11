@@ -1,7 +1,11 @@
 from pathlib import Path
+import os
 import shutil
+import signal
 import subprocess
+from tempfile import TemporaryDirectory
 import sys
+from celery.exceptions import SoftTimeLimitExceeded
 from mistune import markdown
 import pandas as pd
 from PIL import Image
@@ -11,19 +15,32 @@ class ConversionError(Exception):
     pass
 
 
+LIBREOFFICE_TIMEOUT_SECONDS = 120
+
+
 def convert_with_libreoffice(input_file: Path, output_file: Path):
-    subprocess.run(
-        [
+    with TemporaryDirectory(prefix="stixify-libreoffice-") as profile:
+        command = [
             "libreoffice",
+            f"-env:UserInstallation={Path(profile).as_uri()}",
             "--headless",
             "--convert-to",
             "pdf",
             "--outdir",
             str(output_file.parent),
             str(input_file),
-        ],
-        check=True,
-    )
+        ]
+        with subprocess.Popen(command, start_new_session=True) as process:
+            try:
+                return_code = process.wait(timeout=LIBREOFFICE_TIMEOUT_SECONDS)
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+            if return_code:
+                raise subprocess.CalledProcessError(return_code, command)
     # LibreOffice writes to <same-name>.pdf in same dir
     converted_file = output_file.parent / (input_file.stem + ".pdf")
     if converted_file != output_file:
@@ -94,6 +111,12 @@ def make_conversion(input_file: Path, output_file: Path):
             shutil.copy(input_file, output_file)
         else:
             raise ConversionError(f"Unsupported file extension: {ext}")
+    except SoftTimeLimitExceeded:
+        raise
+    except subprocess.TimeoutExpired as error:
+        raise ConversionError(
+            f"PDF preview conversion exceeded {LIBREOFFICE_TIMEOUT_SECONDS} seconds."
+        ) from error
     except Exception as e:
         raise ConversionError(f"failed to convert {input_file.name} to pdf: {e}") from e
     return output_file
