@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 from unittest.mock import MagicMock, patch, call
 import uuid
+import httpx
 import pytest
 from stixify.worker.tasks import job_completed_with_error, new_task, process_post
 from stixify.web import models
@@ -11,6 +12,7 @@ from dogesec_commons.stixifier.stixifier import StixifyProcessor
 from dogesec_commons.stixifier.models import Profile
 from django.core.files.base import ContentFile
 from django.test import override_settings
+from openai import NotFoundError
 from txt2stix.txt2stix import Txt2StixData
 
 from stixify.worker import tasks
@@ -112,6 +114,34 @@ def fake_stixifier_processor(tmpdir):
     mocked_processor.tmpdir = MagicMock()
     mocked_processor.filename = "test.md"
     return mocked_processor
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("provider_code,stage,expected_code", [
+    ("model_not_found", "txt2stix", "model_unavailable"),
+    ("missing_resource", "txt2stix", "file_processing_failed"),
+    ("model_not_found", "file2txt", "file_processing_failed"),
+])
+def test_process_post_classifies_only_unavailable_extraction_models(
+    stixify_job, fake_stixifier_processor, provider_code, stage, expected_code,
+):
+    response = httpx.Response(404, request=httpx.Request("POST", "https://example.invalid"))
+    provider_detail = "Raw provider error must stay out of the classified job message"
+    getattr(fake_stixifier_processor, stage).side_effect = NotFoundError(
+        provider_detail, response=response, body={"code": provider_code},
+    )
+    with patch("stixify.worker.process_post.StixifyProcessor", return_value=fake_stixifier_processor):
+        process_post.si(stixify_job.id).delay()
+
+    stixify_job.refresh_from_db()
+    assert stixify_job.state == models.JobState.FAILED
+    assert stixify_job.completion_time is not None
+    assert stixify_job.extra["failure"]["code"] == expected_code
+    if expected_code == "model_unavailable":
+        assert stixify_job.extra["failure"]["stage"] == "txt2stix"
+        assert "Contact support to update the profile before retrying" in stixify_job.error
+        assert provider_detail not in stixify_job.error
+    assert fake_stixifier_processor.upload_to_arango.call_count == 0
 
 
 @pytest.fixture

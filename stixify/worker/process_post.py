@@ -10,6 +10,7 @@ from django.db import transaction
 from django.utils import timezone
 from dogesec_commons.stixifier.models import Profile
 from dogesec_commons.stixifier.stixifier import ReportProperties, StixifyProcessor
+from openai import NotFoundError
 from txt2stix.utils import Txt2StixData
 
 from stixify.web import models
@@ -29,6 +30,11 @@ class ReportStageTimeout(TimeoutError):
         return f"Report processing exceeded its deadline during {self.stage}. You can retry the report."
 
 
+class ReportModelUnavailable(RuntimeError):
+    def __str__(self):
+        return "The extraction profile uses an AI model that is unavailable. Contact support to update the profile before retrying."
+
+
 @contextmanager
 def _time_stage(job_id, file_id, stage):
     started = monotonic()
@@ -38,6 +44,10 @@ def _time_stage(job_id, file_id, stage):
         succeeded = True
     except SoftTimeLimitExceeded as exc:
         raise ReportStageTimeout(stage) from exc
+    except NotFoundError as exc:
+        if stage == "txt2stix" and exc.code == "model_not_found":
+            raise ReportModelUnavailable() from exc
+        raise
     finally:
         logging.info(
             "Job %s file %s stage=%s elapsed_seconds=%.3f succeeded=%s",
@@ -313,6 +323,8 @@ def process_post_impl(job_id, file_id=None, *args):
         job.extra = job.extra or {}
         if isinstance(e, ReportStageTimeout):
             job.extra.setdefault("failure", {"code": "stage_deadline_exceeded", "stage": e.stage})
+        elif isinstance(e, ReportModelUnavailable):
+            job.extra.setdefault("failure", {"code": "model_unavailable", "stage": "txt2stix"})
         elif isinstance(e, PDFConversionBudgetExceeded):
             job.extra.setdefault("failure", {"code": "pdf_fallback_budget_exceeded", "stage": "file2txt"})
         else:
