@@ -163,3 +163,30 @@ def test_large_document_keeps_source_page_positions_on_chunk_failure(tmp_path, m
     assert local_pdf.local_pages(original, PdfReader(original).pages) == [
         "110", "120", None, None, "150",
     ]
+
+
+@pytest.mark.parametrize("mode,opt_in,use_local", [
+    ("pdf", True, True),
+    ("pdf", False, False),
+    ("mhtml-pdf", True, False),
+])
+def test_pdf_dispatch_requires_profile_opt_in(settings, monkeypatch, mode, opt_in, use_local):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from stixify.web.models import JobType
+    from stixify.worker import local_pdf, process_post
+
+    profile_id = uuid4()
+    settings.LOCAL_PDF_PROFILE_IDS = {str(profile_id)} if opt_in else set()
+    processor = Mock(profile=SimpleNamespace(id=profile_id))
+    job = SimpleNamespace(id=uuid4(), type=JobType.IMPORT_FILE, extra={})
+    file = SimpleNamespace(id=uuid4(), mode=mode)
+    local = Mock(return_value="kreuzberg-4.10.4")
+    monkeypatch.setattr(local_pdf, "convert_opted_in_pdf", local)
+
+    process_post._process_file(processor, job, file)
+
+    assert local.called == use_local
+    assert processor.file2txt.called == (not use_local)
+    processor.txt2stix.assert_called_once_with()
