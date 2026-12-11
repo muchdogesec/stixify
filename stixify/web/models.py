@@ -374,3 +374,22 @@ class ObjectValue(models.Model):
 
     def __str__(self) -> str:
         return f"ObjectValue(stix_id={self.stix_id}, type={self.type})"
+
+
+class PDFConversionBudgetDay(models.Model):
+    date = models.DateField(primary_key=True)
+    reserved_pages = models.PositiveIntegerField(default=0)
+
+
+class PDFConversionReservation(models.Model):
+    job_id = models.UUIDField()
+    file_id = models.UUIDField()
+    day = models.ForeignKey(PDFConversionBudgetDay, on_delete=models.PROTECT)
+    pages = models.PositiveIntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["job_id", "file_id"], name="unique_pdf_conversion_attempt",
+            ),
+        ]

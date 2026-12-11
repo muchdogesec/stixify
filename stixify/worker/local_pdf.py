@@ -1,0 +1,201 @@
+"""Opt-in PDF conversion. Legacy processors remain the default for other profiles."""
+from collections import Counter
+import logging
+import re
+from time import monotonic, sleep
+from urllib.parse import urlsplit
+
+import requests
+from file2txt.converter import Fanger
+from file2txt.parsers.core import BaseParser
+from file2txt.parsers.marker_file_parser import MarkerAPIError, MarkerPdfFileParser, split_marker_pages
+
+from .pdf_fallback_budget import reconcile_pdf_fallback, reserve_pdf_fallback
+
+
+DATALAB_CONVERT = "https://www.datalab.to/api/v1/convert"
+MAX_LOCAL_BYTES = 16 * 1024 * 1024
+MAX_LOCAL_PAGES = 75
+DATALAB_PAGE = re.compile(r"^\{(\d+)\}-{16,}[ \t]*$", re.MULTILINE)
+TABLE_HEADING = re.compile(r"^\s*(?:table|tab\.)\s+[a-z]?\d+\b", re.IGNORECASE | re.MULTILINE)
+CRITICAL_TOKEN = re.compile(
+    r"\b(?:cve-\d{4}-\d{4,}|[a-f\d]{32,64}|(?:\d{1,3}\.){3}\d{1,3})\b", re.IGNORECASE,
+)
+
+
+def _words(text):
+    return Counter(re.findall(r"[a-z\d]{2,}", text.casefold()))
+
+
+def _is_readable(reference, candidate):
+    expected = _words(reference)
+    if not expected:
+        return not candidate.strip()
+    actual = _words(candidate)
+    if not actual:
+        return False
+    critical = {match.casefold() for match in CRITICAL_TOKEN.findall(reference)}
+    kept = {match.casefold() for match in CRITICAL_TOKEN.findall(candidate)}
+    return critical <= kept and (expected & actual).total() / expected.total() >= 0.80
+
+
+def _has_repeated_horizontal_rules(page):
+    stream = page.get_contents()
+    if stream is None:
+        return False
+    previous = None
+    rules = 0
+    for operands, operator in stream.operations:
+        if operator == b"m":
+            previous = operands
+        elif operator == b"l" and previous is not None:
+            x, y = operands
+            if abs(y-previous[1]) < 1 and abs(x-previous[0]) > 50:
+                rules += 1
+                if rules >= 3:
+                    return True
+            previous = operands
+        elif operator in {b"re", b"c", b"v", b"y", b"h", b"S", b"n"}:
+            previous = None
+    return False
+
+
+def local_pages(path, reference_pages):
+    from kreuzberg import ExtractionConfig, PageConfig, extract_file_sync
+
+    if len(reference_pages) > MAX_LOCAL_PAGES or path.stat().st_size > MAX_LOCAL_BYTES:
+        return None
+    references = [page.extract_text() or "" for page in reference_pages]
+    if any(
+        TABLE_HEADING.search(text) or _has_repeated_horizontal_rules(page)
+        or (not _words(text) and page.images.keys())
+        for page, text in zip(reference_pages, references)
+    ):
+        return None
+    result = extract_file_sync(
+        path, config=ExtractionConfig(
+            output_format="markdown", disable_ocr=True, use_cache=False,
+            pages=PageConfig(extract_pages=True), extraction_timeout_secs=30,
+        ),
+    )
+    pages = {row["page_number"]: row["content"] for row in (result.pages or [])}
+    if set(pages) != set(range(1, len(references)+1)):
+        return None
+    ordered = [pages[index] for index in range(1, len(references)+1)]
+    if not any(page.strip() for page in ordered):
+        return None
+    return ordered if all(_is_readable(ref, page) for ref, page in zip(references, ordered)) else None
+
+
+def _split_fast_pages(markdown, page_count):
+    parts = DATALAB_PAGE.split(markdown)
+    if len(parts) > 1:
+        indices = [int(index) for index in parts[1::2]]
+        if parts[0].strip() or indices not in (list(range(page_count)), list(range(1, page_count+1))):
+            raise MarkerAPIError("Datalab Fast returned inconsistent page numbers")
+        pages = [part.strip() for part in parts[2::2]]
+    else:
+        pages = split_marker_pages(markdown)
+    if len(pages) != page_count:
+        raise MarkerAPIError("Datalab Fast did not return Markdown for the expected page count")
+    return pages
+
+
+class FastPDFParser(MarkerPdfFileParser):
+    def __init__(self, *args, page_count, job_id, file_id, **kwargs):
+        self.page_count = page_count
+        self.job_id = job_id
+        self.file_id = file_id
+        super().__init__(*args, **kwargs)
+
+    def extract_text(self):
+        headers = {"X-Api-Key": self.api_key}
+        deadline = monotonic() + 180
+        with self.file_path.open("rb") as source, requests.Session() as session:
+            reserve_pdf_fallback(self.job_id, self.file_id, self.page_count)
+            response = session.post(
+                DATALAB_CONVERT, headers=headers, timeout=(10, 45), allow_redirects=False,
+                files={"file": (self.file_path.name, source, "application/pdf")},
+                data={"mode": "fast", "output_format": "markdown", "paginate": "true",
+                      "max_pages": self.page_count, "keep_pageheader_in_output": "true",
+                      "keep_pagefooter_in_output": "true"},
+            )
+            response.raise_for_status()
+            payload = response.json()
+            status_url = None
+            while payload.get("status") != "complete":
+                if payload.get("success") is False or payload.get("status") in {"failed", "error", "canceled"}:
+                    raise MarkerAPIError("Datalab Fast could not complete the PDF")
+                if deadline - monotonic() <= 3:
+                    raise MarkerAPIError("Timed out waiting for Datalab Fast")
+                if status_url is None:
+                    status_url = payload["request_check_url"]
+                    parsed = urlsplit(status_url)
+                    if parsed.scheme != "https" or parsed.netloc not in {"www.datalab.to", "datalab.to"}:
+                        raise MarkerAPIError("Datalab returned an unexpected status URL")
+                sleep(2)
+                remaining = deadline - monotonic()
+                response = session.get(
+                    status_url, headers=headers, timeout=(min(5, remaining), min(30, remaining)),
+                    allow_redirects=False,
+                )
+                response.raise_for_status()
+                payload = response.json()
+            if payload.get("result_url") and not payload.get("markdown"):
+                url = payload["result_url"]
+                if urlsplit(url).scheme != "https":
+                    raise MarkerAPIError("Datalab returned an invalid result URL")
+                response = session.get(url, timeout=(5, 30))
+                response.raise_for_status()
+                payload = {**payload, **response.json()}
+
+        reconcile_pdf_fallback(self.job_id, self.file_id, payload.get("page_count"))
+        markdown = payload.get("markdown")
+        if payload.get("success") is False or not isinstance(markdown, str) or not markdown.strip():
+            raise MarkerAPIError("Datalab Fast did not produce readable Markdown")
+        pages = _split_fast_pages(markdown, self.page_count)
+        self.parse_images(payload.get("images") or {})
+        return pages
+
+
+def convert_opted_in_pdf(processor, job_id, file_id, vision_key):
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    # Page counting is required before any paid submission.
+    reader = PdfReader(processor.filename)
+    page_count = len(reader.pages)
+    if page_count < 1:
+        raise MarkerAPIError("PDF has no pages to convert")
+
+    pages = None
+    if processor.profile.ignore_image_refs and not processor.profile.extract_text_from_image:
+        try:
+            pages = local_pages(processor.filename, reader.pages)
+        except (ValueError, OSError, RuntimeError) as exc:
+            logging.warning("PDF conversion will fall back for job %s (%s)", job_id, type(exc).__name__)
+
+    if pages is not None:
+        output = BaseParser.join_pages(pages)
+        backend = "kreuzberg-4.10.4"
+    else:
+        parser = FastPDFParser(
+            processor.filename, "pdf", processor.profile.extract_text_from_image, vision_key,
+            base_url=processor.base_url, page_count=page_count, job_id=job_id, file_id=file_id,
+        )
+        try:
+            output = parser.convert(processed_image_base_url=processor.processed_image_base_url)
+        except requests.RequestException as exc:
+            raise MarkerAPIError("The paid PDF conversion request failed") from exc
+        for name, image in parser.images.items():
+            buffer = BytesIO()
+            buffer.name = name
+            image.save(buffer, format="png")
+            processor.md_images.append(buffer)
+        backend = "datalab-fast"
+
+    processor.output_md = Fanger(output).defang() if processor.profile.defang else output
+    processor.md_file = processor.tmpdir / f"post_md_{file_id}.md"
+    processor.md_file.write_text(processor.output_md, encoding="utf-8")
+    return backend
