@@ -66,12 +66,6 @@ def local_pages(path, reference_pages):
     if len(reference_pages) > MAX_LOCAL_PAGES or path.stat().st_size > MAX_LOCAL_BYTES:
         return None
     references = [page.extract_text() or "" for page in reference_pages]
-    if any(
-        TABLE_HEADING.search(text) or _has_repeated_horizontal_rules(page)
-        or (not _words(text) and page.images.keys())
-        for page, text in zip(reference_pages, references)
-    ):
-        return None
     result = extract_file_sync(
         path, config=ExtractionConfig(
             output_format="markdown", disable_ocr=True, use_cache=False,
@@ -81,29 +75,36 @@ def local_pages(path, reference_pages):
     pages = {row["page_number"]: row["content"] for row in (result.pages or [])}
     if set(pages) != set(range(1, len(references)+1)):
         return None
-    ordered = [pages[index] for index in range(1, len(references)+1)]
-    if not any(page.strip() for page in ordered):
-        return None
-    return ordered if all(_is_readable(ref, page) for ref, page in zip(references, ordered)) else None
+    return [
+        pages[index] if (
+            not TABLE_HEADING.search(text) and not _has_repeated_horizontal_rules(page)
+            and (_words(text) or not page.images.keys()) and _is_readable(text, pages[index])
+        ) else None
+        for index, (page, text) in enumerate(zip(reference_pages, references), start=1)
+    ]
 
 
-def _split_fast_pages(markdown, page_count):
+def _split_fast_pages(markdown, page_indices, total_pages):
+    markdown = markdown.replace("\r\n", "\n")
     parts = DATALAB_PAGE.split(markdown)
     if len(parts) > 1:
         indices = [int(index) for index in parts[1::2]]
-        if parts[0].strip() or indices not in (list(range(page_count)), list(range(1, page_count+1))):
+        if parts[0].strip() or indices not in (page_indices, [index+1 for index in page_indices]):
             raise MarkerAPIError("Datalab Fast returned inconsistent page numbers")
         pages = [part.strip() for part in parts[2::2]]
-    else:
+    elif len(page_indices) == total_pages:
         pages = split_marker_pages(markdown)
-    if len(pages) != page_count:
+    else:
+        raise MarkerAPIError("Datalab Fast omitted page numbers on a partial conversion")
+    if len(pages) != len(page_indices):
         raise MarkerAPIError("Datalab Fast did not return Markdown for the expected page count")
     return pages
 
 
 class FastPDFParser(MarkerPdfFileParser):
-    def __init__(self, *args, page_count, job_id, file_id, **kwargs):
-        self.page_count = page_count
+    def __init__(self, *args, local, job_id, file_id, **kwargs):
+        self.local = local
+        self.page_indices = [i for i, page in enumerate(local) if page is None]
         self.job_id = job_id
         self.file_id = file_id
         super().__init__(*args, **kwargs)
@@ -112,12 +113,12 @@ class FastPDFParser(MarkerPdfFileParser):
         headers = {"X-Api-Key": self.api_key}
         deadline = monotonic() + 180
         with self.file_path.open("rb") as source, requests.Session() as session:
-            reserve_pdf_fallback(self.job_id, self.file_id, self.page_count)
+            reserve_pdf_fallback(self.job_id, self.file_id, len(self.page_indices))
             response = session.post(
                 DATALAB_CONVERT, headers=headers, timeout=(10, 45), allow_redirects=False,
                 files={"file": (self.file_path.name, source, "application/pdf")},
                 data={"mode": "fast", "output_format": "markdown", "paginate": "true",
-                      "max_pages": self.page_count, "keep_pageheader_in_output": "true",
+                      "page_range": ",".join(map(str, self.page_indices)), "keep_pageheader_in_output": "true",
                       "keep_pagefooter_in_output": "true"},
             )
             response.raise_for_status()
@@ -153,9 +154,12 @@ class FastPDFParser(MarkerPdfFileParser):
         markdown = payload.get("markdown")
         if payload.get("success") is False or not isinstance(markdown, str) or not markdown.strip():
             raise MarkerAPIError("Datalab Fast did not produce readable Markdown")
-        pages = _split_fast_pages(markdown, self.page_count)
+        pages = _split_fast_pages(markdown, self.page_indices, len(self.local))
         self.parse_images(payload.get("images") or {})
-        return pages
+        merged = list(self.local)
+        for index, page in zip(self.page_indices, pages):
+            merged[index] = page
+        return merged
 
 
 def convert_opted_in_pdf(processor, job_id, file_id, vision_key):
@@ -176,13 +180,15 @@ def convert_opted_in_pdf(processor, job_id, file_id, vision_key):
         except (ValueError, OSError, RuntimeError) as exc:
             logging.warning("PDF conversion will fall back for job %s (%s)", job_id, type(exc).__name__)
 
-    if pages is not None:
+    if not pages or not any(page for page in pages if page is not None):
+        pages = [None] * page_count
+    if None not in pages:
         output = BaseParser.join_pages(pages)
         backend = "kreuzberg-4.10.4"
     else:
         parser = FastPDFParser(
             processor.filename, "pdf", processor.profile.extract_text_from_image, vision_key,
-            base_url=processor.base_url, page_count=page_count, job_id=job_id, file_id=file_id,
+            base_url=processor.base_url, local=pages, job_id=job_id, file_id=file_id,
         )
         try:
             output = parser.convert(processed_image_base_url=processor.processed_image_base_url)
@@ -193,7 +199,7 @@ def convert_opted_in_pdf(processor, job_id, file_id, vision_key):
             buffer.name = name
             image.save(buffer, format="png")
             processor.md_images.append(buffer)
-        backend = "datalab-fast"
+        backend = "kreuzberg+datalab-fast" if any(page is not None for page in pages) else "datalab-fast"
 
     processor.output_md = Fanger(output).defang() if processor.profile.defang else output
     processor.md_file = processor.tmpdir / f"post_md_{file_id}.md"

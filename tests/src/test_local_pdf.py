@@ -83,7 +83,7 @@ def test_paid_parser_checks_the_budget_before_network_access(tmp_path, monkeypat
         side_effect=PDFConversionBudgetExceeded("page limit")
     ))
     parser = local_pdf.FastPDFParser(
-        file_path, "pdf", False, None, page_count=2, job_id=uuid4(), file_id=uuid4(),
+        file_path, "pdf", False, None, local=[None, None], job_id=uuid4(), file_id=uuid4(),
     )
     with pytest.raises(PDFConversionBudgetExceeded, match="page limit"):
         parser.extract_text()
@@ -94,6 +94,48 @@ def test_fast_markdown_keeps_numbered_page_provenance():
     from stixify.worker.local_pdf import _split_fast_pages
 
     result = "{0}" + "-" * 48 + "\n\nPage one\n\n{1}" + "-" * 48 + "\n\n"
-    assert _split_fast_pages(result, 2) == ["Page one", ""]
+    assert _split_fast_pages(result, [0, 1], 2) == ["Page one", ""]
     with pytest.raises(Exception, match="inconsistent page numbers"):
-        _split_fast_pages(result.replace("{1}", "{3}"), 2)
+        _split_fast_pages(result.replace("{1}", "{3}"), [0, 1], 2)
+
+
+
+def test_partial_paid_conversion_requires_matching_source_page_numbers():
+    from stixify.worker.local_pdf import _split_fast_pages
+
+    page = "{4}" + "-" * 48 + "\n\nOriginal page five"
+    assert _split_fast_pages(page, [4], 7) == ["Original page five"]
+    with pytest.raises(Exception, match="omitted page numbers"):
+        _split_fast_pages("Unmarked paid output", [4], 7)
+
+
+def test_partial_fast_conversion_preserves_local_pages(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, Mock
+
+    from stixify.worker import local_pdf
+
+    file_path = tmp_path / "fixture.pdf"
+    file_path.write_bytes(b"%PDF-1.4")
+    monkeypatch.setenv("MARKER_API_KEY", "fixture")
+    network = MagicMock()
+    api = network.__enter__.return_value
+    api.post.return_value.json.return_value = {
+        "status": "complete",
+        "success": True,
+        "page_count": 1,
+        "markdown": "{1}" + "-" * 48 + "\n\nScanned page",
+    }
+    reserve = Mock()
+    reconcile = Mock()
+    monkeypatch.setattr(local_pdf.requests, "Session", Mock(return_value=network))
+    monkeypatch.setattr(local_pdf, "reserve_pdf_fallback", reserve)
+    monkeypatch.setattr(local_pdf, "reconcile_pdf_fallback", reconcile)
+    job_id, file_id = uuid4(), uuid4()
+    parser = local_pdf.FastPDFParser(
+        file_path, "pdf", False, None, local=["First", None, "Last"], job_id=job_id, file_id=file_id,
+    )
+
+    assert parser.extract_text() == ["First", "Scanned page", "Last"]
+    assert api.post.call_args.kwargs["data"]["page_range"] == "1"
+    reserve.assert_called_once_with(job_id, file_id, 1)
+    reconcile.assert_called_once_with(job_id, file_id, 1)
