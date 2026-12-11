@@ -130,9 +130,26 @@ def test_prefork_deadline_finishes_report_job(stixify_job, monkeypatch, soft_lim
     from stixify.worker import process_post as processing
     from stixify.worker.celery import app
 
-    def blocked_conversion(job_id, *args):
+    recovery_job = models.Job.objects.create(type=models.JobType.REPROCESS_FILES)
+
+    def exercise_conversion(job_id, *args):
+        if job_id == str(recovery_job.pk):
+            try:
+                tasks.finish_job(job_id)
+            finally:
+                connections.close_all()
+            return
         with processing._time_stage(job_id, "fixture", "file2txt"):
             sleep(15)
+
+    def wait_for_completion(job):
+        deadline = monotonic() + 12
+        while monotonic() < deadline:
+            job.refresh_from_db()
+            if job.completion_time is not None:
+                return
+            sleep(0.1)
+        pytest.fail(f"Job {job.pk} did not reach a terminal state")
 
     record_failure = tasks.record_task_failure
 
@@ -146,13 +163,12 @@ def test_prefork_deadline_finishes_report_job(stixify_job, monkeypatch, soft_lim
     stixify_job.type = models.JobType.REPROCESS_FILES
     stixify_job.save(update_fields=["type"])
     monkeypatch.setattr(tasks, "record_task_failure", record_failure_and_close_connection)
-    monkeypatch.setattr(processing, "process_post_impl", blocked_conversion)
+    monkeypatch.setattr(processing, "process_post_impl", exercise_conversion)
     monkeypatch.setattr(process_post, "soft_time_limit", None)
-    monkeypatch.setitem(app.conf, "broker_url", os.environ["STIXIFY_TEST_REDIS_URL"])
+    monkeypatch.setenv("CELERY_BROKER_URL", os.environ["STIXIFY_TEST_REDIS_URL"])
     queue = f"stixify-deadline-{uuid4()}"
     connections.close_all()
 
-    # After a hard timeout Celery replaces the killed child before shutdown completes.
     with start_worker(
         app, pool="prefork", concurrency=1, queues=[queue],
         perform_ping_check=False, shutdown_timeout=30,
@@ -160,13 +176,12 @@ def test_prefork_deadline_finishes_report_job(stixify_job, monkeypatch, soft_lim
         process_post.apply_async(
             (str(stixify_job.id),), queue=queue, time_limit=3, soft_time_limit=soft_limit,
         )
-        deadline = monotonic() + 12
-        while monotonic() < deadline:
-            stixify_job.refresh_from_db()
-            if stixify_job.completion_time is not None:
-                break
-            sleep(0.1)
+        wait_for_completion(stixify_job)
+        # A hard timeout replaces the child. Wait for useful work on the pool before shutting it down.
+        process_post.apply_async((str(recovery_job.pk),), queue=queue, time_limit=10)
+        wait_for_completion(recovery_job)
 
+    assert recovery_job.state == models.JobState.COMPLETED
     assert stixify_job.state == models.JobState.FAILED
     assert stixify_job.completion_time is not None
     assert expected in stixify_job.error
