@@ -188,3 +188,10 @@ def update_knowledgebase(job_id):
 @shared_task
 def auto_refresh_statistics_data():
     build_data_and_add_to_cache(timezone.now())
+
+
+@shared_task
+def sweep_reprocess_checkpoints():
+    from stixify.worker.reprocess_checkpoint import delete_expired_checkpoints
+
+    delete_expired_checkpoints()

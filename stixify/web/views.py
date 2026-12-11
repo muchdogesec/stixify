@@ -579,7 +579,7 @@ class FileView(
             value = validated_data[key]
             if hasattr(value, "isoformat"):
                 value = value.isoformat()
-            elif value is not None:
+            elif value is not None and not isinstance(value, bool):
                 value = str(value)
             options[key] = value
         return options

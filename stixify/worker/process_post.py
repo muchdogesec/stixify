@@ -15,7 +15,7 @@ from txt2stix.utils import Txt2StixData
 from stixify.web import models
 from stixify.web.models import File, Job
 from stixify.web.values.values import collect_object_values, replace_object_values
-from stixify.worker import pdf_converter
+from stixify.worker import pdf_converter, reprocess_checkpoint
 from stixify.worker.upload_lock import upload_lock
 
 
@@ -57,8 +57,16 @@ def _update_reprocess_progress(job, file_id, error=None):
     )
 
 
+def _reprocess_skips_extraction(job):
+    value = (job.extra or {}).get("skip_extraction")
+    # Existing jobs stored DRF booleans as strings.
+    return value is True or value == "True"
+
+
 def _process_file(processor, job, file):
-    skip_extraction = bool((job.extra or {}).get("skip_extraction"))
+    profile = processor.profile
+    fingerprint = None
+    skip_extraction = _reprocess_skips_extraction(job)
     is_reprocess = job.type == models.JobType.REPROCESS_FILES
 
     if is_reprocess and skip_extraction:
@@ -70,13 +78,36 @@ def _process_file(processor, job, file):
         with _time_stage(job.id, file.id, "bundle_from_saved_extraction"):
             processor.txt2stix(txt2stix_data)
     else:
-        with _time_stage(job.id, file.id, "file2txt"):
-            processor.file2txt()
-        with _time_stage(job.id, file.id, "txt2stix"):
-            processor.txt2stix()
+        markdown = extraction = None
+        if (
+            settings.REPROCESS_STAGE_CHECKPOINTS and is_reprocess
+            and file.mode == file.process_mode and not profile.extract_text_from_image
+            and profile.ignore_image_refs
+        ):
+            with _time_stage(job.id, file.id, "load_checkpoint"):
+                fingerprint = reprocess_checkpoint.checkpoint_fingerprint(processor)
+                markdown, extraction = reprocess_checkpoint.load_checkpoint(file, job, fingerprint)
+        if markdown is None:
+            with _time_stage(job.id, file.id, "file2txt"):
+                processor.file2txt()
+            if fingerprint is not None:
+                reprocess_checkpoint.save_checkpoint(file, job, fingerprint, processor.output_md)
+        else:
+            processor.output_md = markdown
+        if extraction is None:
+            with _time_stage(job.id, file.id, "txt2stix"):
+                processor.txt2stix()
+        else:
+            with _time_stage(job.id, file.id, "bundle_from_checkpoint"):
+                processor.txt2stix(extraction)
+        if fingerprint is not None:
+            reprocess_checkpoint.save_checkpoint(
+                file, job, fingerprint, processor.output_md, processor.txt2stix_data
+            )
 
     with _time_stage(job.id, file.id, "write_bundle"):
         processor.write_bundle(processor.bundler)
+    return fingerprint
 
 
 def process_post_impl(job_id, file_id=None, *args):
@@ -121,7 +152,7 @@ def process_post_impl(job_id, file_id=None, *args):
         with _time_stage(job.id, file.id, "load_input"):
             reuse_extraction = (
                 job.type == models.JobType.REPROCESS_FILES
-                and bool((job.extra or {}).get("skip_extraction"))
+                and _reprocess_skips_extraction(job)
             )
             # The processor materializes its input in the constructor. A graph-only
             # replay consumes saved Markdown and extraction data instead.
@@ -167,7 +198,7 @@ def process_post_impl(job_id, file_id=None, *args):
             report_prop=report_props, extra=dict(_stixify_file_id=str(file.id))
         )
 
-        _process_file(processor, job, file)
+        checkpoint_fingerprint = _process_file(processor, job, file)
 
         with transaction.atomic():
             # Serialize publications of the same file without holding the global
@@ -206,6 +237,10 @@ def process_post_impl(job_id, file_id=None, *args):
 
             with _time_stage(job.id, file.id, "object_values"):
                 replace_object_values(file, object_values)
+            if checkpoint_fingerprint is not None:
+                models.ReprocessCheckpoint.objects.filter(
+                    file=file, job=job, fingerprint=checkpoint_fingerprint,
+                ).delete()
     except Exception as e:
         error = str(e)
         job.error = "failed to process file"

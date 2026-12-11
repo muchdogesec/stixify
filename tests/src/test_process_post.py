@@ -746,3 +746,92 @@ def test_bulk_routing_sets_queue_on_every_chain_step(settings, file_count, queue
     steps = make_chain.call_args.args
     assert [step.args for step in steps] == [(job.id, file_id) for file_id in ids]
     assert [step.options.get("queue") for step in steps] == [expected] * file_count
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("failure_stage", ["txt2stix", "write_bundle"])
+def test_failed_reprocess_resumes_at_first_incomplete_stage(
+    stixify_file, tmp_path, settings, failure_stage,
+):
+    from stixify.worker.process_post import _process_file
+
+    settings.REPROCESS_STAGE_CHECKPOINTS = True
+    settings.INPUT_TOKEN_LIMIT = 10000
+    stixify_file.profile.ignore_image_refs = True
+    source = tmp_path / "report.md"
+    source.write_text("# Unchanged source")
+    first_job = models.Job.objects.create(
+        file=stixify_file, type=models.JobType.REPROCESS_FILES, state=models.JobState.PROCESSING,
+    )
+
+    def processor():
+        return MagicMock(
+            filename=source, profile=stixify_file.profile, file2txt_mode="md",
+            output_md="# Converted source", txt2stix_data=fake_txt2stix_data(),
+        )
+
+    failed_processor = processor()
+    getattr(failed_processor, failure_stage).side_effect = RuntimeError("interrupted")
+    with pytest.raises(RuntimeError, match="interrupted"):
+        _process_file(failed_processor, first_job, stixify_file)
+    first_job.state = models.JobState.FAILED
+    first_job.save(update_fields=["state"])
+
+    retry = models.Job.objects.create(file=stixify_file, type=models.JobType.REPROCESS_FILES)
+    resumed_processor = processor()
+    _process_file(resumed_processor, retry, stixify_file)
+
+    resumed_processor.file2txt.assert_not_called()
+    if failure_stage == "txt2stix":
+        resumed_processor.txt2stix.assert_called_once_with()
+    else:
+        resumed_processor.txt2stix.assert_called_once_with(fake_txt2stix_data())
+    resumed_processor.write_bundle.assert_called_once()
+    assert models.ReprocessCheckpoint.objects.get(file=stixify_file).job == retry
+
+
+@pytest.mark.django_db
+def test_reprocess_checkpoint_rejects_different_source_and_profile(stixify_file, tmp_path, settings):
+    from stixify.worker import reprocess_checkpoint
+
+    source = tmp_path / "original.md"
+    source.write_text("Original bytes")
+    profile = stixify_file.profile
+    processor = MagicMock(filename=source, profile=profile, file2txt_mode="md")
+    job = models.Job.objects.create(
+        file=stixify_file, type=models.JobType.REPROCESS_FILES, state=models.JobState.FAILED,
+    )
+    original = reprocess_checkpoint.checkpoint_fingerprint(processor)
+    reprocess_checkpoint.save_checkpoint(stixify_file, job, original, "Equivalent markdown")
+
+    source.write_text("Changed bytes")
+    assert reprocess_checkpoint.checkpoint_fingerprint(processor) != original
+    source.write_text("Original bytes")
+    profile.ai_settings_extractions = ["openai:gpt-6-luna"]
+    different_profile = reprocess_checkpoint.checkpoint_fingerprint(processor)
+    assert reprocess_checkpoint.load_checkpoint(stixify_file, job, different_profile) == (None, None)
+
+
+@pytest.mark.django_db
+def test_checkpoint_round_trip_omits_null_model_fields(stixify_job):
+    from stixify.worker import reprocess_checkpoint
+
+    extraction = Txt2StixData.model_construct(relationships=None, attack_flow=None)
+    fingerprint = "a" * 64
+    reprocess_checkpoint.save_checkpoint(
+        stixify_job.file, stixify_job, fingerprint, "Processed text", extraction,
+    )
+
+    markdown, restored = reprocess_checkpoint.load_checkpoint(
+        stixify_job.file, stixify_job, fingerprint,
+    )
+    assert markdown == "Processed text"
+    assert isinstance(restored, Txt2StixData)
+
+
+@pytest.mark.parametrize("stored,expected", [(False, False), (True, True), ("False", False), ("True", True)])
+def test_reprocess_reads_current_and_legacy_boolean_values(stored, expected):
+    from stixify.worker.process_post import _reprocess_skips_extraction
+
+    job = models.Job(extra={"skip_extraction": stored})
+    assert _reprocess_skips_extraction(job) is expected
