@@ -16,13 +16,14 @@ from file2txt.parsers.marker_file_parser import MarkerAPIError, MarkerPdfFilePar
 from .pdf_fallback_budget import reconcile_pdf_fallback, reserve_pdf_fallback
 
 
-LOCAL_PDF_CHECKPOINT_VERSION = "kreuzberg-4.10.4+datalab-fast-subset-v1"
+LOCAL_PDF_CHECKPOINT_VERSION = "kreuzberg-4.10.4+datalab-fast-subset-v2"
 DATALAB_CONVERT = "https://www.datalab.to/api/v1/convert"
 MAX_LOCAL_BYTES = 16 * 1024 * 1024
 LOCAL_CHUNK_PAGES = 48
 PDF_SUBSET_EXCLUDED_KEYS = ("/Annots", "/B", "/StructParents")
 MAX_LOCAL_PAGES = 600
 MAX_LOCAL_SECONDS = 60
+MIN_NATIVE_WORDS_WITH_IMAGES = 32
 DATALAB_PAGE = re.compile(r"^\{(\d+)\}-{16,}[ \t]*$", re.MULTILINE)
 TABLE_HEADING = re.compile(r"^\s*(?:table|tab\.)\s+[a-z]?\d+\b", re.IGNORECASE | re.MULTILINE)
 CRITICAL_TOKEN = re.compile(
@@ -104,7 +105,9 @@ def _convert_local_chunk(path, reference_pages, timeout):
     return [
         pages[index] if (
             not TABLE_HEADING.search(text) and not _has_repeated_horizontal_rules(page)
-            and (_words(text) or not page.images.keys()) and _is_readable(text, pages[index])
+            # A scanned page can have a short selectable header or footer.
+            and (_words(text).total() >= MIN_NATIVE_WORDS_WITH_IMAGES or not page.images.keys())
+            and _is_readable(text, pages[index])
         ) else None
         for index, (page, text) in enumerate(zip(reference_pages, references), start=1)
     ]
@@ -228,6 +231,11 @@ class FastPDFParser(MarkerPdfFileParser):
             raise MarkerAPIError("Datalab Fast did not produce readable Markdown")
         submitted_page_count = len(self.page_indices)
         pages = _split_fast_pages(markdown, list(range(submitted_page_count)), submitted_page_count)
+        if any(not page for page in pages):
+            source_pages = PdfReader(self.file_path).pages
+            for index, page in zip(self.page_indices, pages):
+                if not page and ((source_pages[index].extract_text() or "").strip() or source_pages[index].images.keys()):
+                    raise MarkerAPIError(f"Datalab Fast omitted content from source page {index + 1}")
         self.parse_images(payload.get("images") or {})
         merged = list(self.local)
         for index, page in zip(self.page_indices, pages):

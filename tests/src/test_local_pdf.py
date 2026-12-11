@@ -28,6 +28,70 @@ def test_local_readability_preserves_http_url_paths_and_queries():
     assert not _is_readable(source, source.replace("&b=2", ""))
 
 
+def test_local_scan_with_selectable_footer_requires_fallback(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from stixify.worker import local_pdf
+
+    footer = "Quarterly report page one"
+    prose = "The report contains readable technical findings. " * 9
+    pages = [
+        Mock(extract_text=Mock(return_value=footer), images={"scan": None}),
+        Mock(extract_text=Mock(return_value=footer), images={}),
+        Mock(extract_text=Mock(return_value=prose), images={"small-logo": None}),
+    ]
+    result = SimpleNamespace(pages=[
+        {"page_number": index, "content": page.extract_text()}
+        for index, page in enumerate(pages, start=1)
+    ])
+    monkeypatch.setattr("kreuzberg.extract_file_sync", Mock(return_value=result))
+    monkeypatch.setattr(local_pdf, "_has_repeated_horizontal_rules", lambda page: False)
+
+    assert local_pdf._convert_local_chunk(tmp_path / "fixture.pdf", pages, 60) == [
+        None, footer, prose,
+    ]
+
+
+def test_paid_empty_scan_page_fails_without_discarding_original_page_index(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, Mock
+
+    from PIL import Image
+    from pypdf import PdfReader, PdfWriter
+    from stixify.worker import local_pdf
+
+    scan = tmp_path / "scan.pdf"
+    Image.new("RGB", (100, 100), "white").save(scan)
+    source = tmp_path / "source.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(100, 100)
+    writer.add_page(PdfReader(scan).pages[0])
+    writer.add_blank_page(100, 100)
+    writer.write(source)
+    monkeypatch.setenv("MARKER_API_KEY", "fixture")
+    session = MagicMock()
+    session.__enter__.return_value.post.return_value.json.return_value = {
+        "status": "complete", "success": True, "page_count": 2,
+        "markdown": "{0}" + "-" * 48 + "\n{1}" + "-" * 48 + "\nFinal page",
+    }
+    monkeypatch.setattr(local_pdf.requests, "Session", Mock(return_value=session))
+    monkeypatch.setattr(local_pdf, "reserve_pdf_fallback", Mock())
+    reconcile = Mock()
+    monkeypatch.setattr(local_pdf, "reconcile_pdf_fallback", reconcile)
+    parser = local_pdf.FastPDFParser(
+        source, "pdf", False, None, local=["First", None, None], job_id=uuid4(), file_id=uuid4(),
+    )
+
+    with pytest.raises(local_pdf.MarkerAPIError, match="omitted content from source page 2"):
+        parser.extract_text()
+    reconcile.assert_called_once_with(parser.job_id, parser.file_id, 2)
+
+    session.__enter__.return_value.post.return_value.json.return_value["markdown"] = (
+        "{0}" + "-" * 48 + "\nScanned content\n{1}" + "-" * 48 + "\n"
+    )
+    assert parser.extract_text() == ["First", "Scanned content", ""]
+
+
 @pytest.mark.django_db
 def test_fallback_refuses_duplicate_and_enforces_per_job_limit(settings):
     settings.LOCAL_PDF_FALLBACK_PAGES_PER_JOB = 5
