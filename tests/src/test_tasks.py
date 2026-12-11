@@ -124,6 +124,7 @@ def test_prefork_deadline_finishes_report_job(stixify_job, monkeypatch, soft_lim
     from time import monotonic, sleep
     from uuid import uuid4
 
+    from celery import Celery
     from celery.contrib.testing.worker import start_worker
     from django.db import connections
 
@@ -164,22 +165,29 @@ def test_prefork_deadline_finishes_report_job(stixify_job, monkeypatch, soft_lim
     stixify_job.save(update_fields=["type"])
     monkeypatch.setattr(tasks, "record_task_failure", record_failure_and_close_connection)
     monkeypatch.setattr(processing, "process_post_impl", exercise_conversion)
-    monkeypatch.setattr(process_post, "soft_time_limit", None)
-    monkeypatch.setenv("CELERY_BROKER_URL", os.environ["STIXIFY_TEST_REDIS_URL"])
+    broker_url = os.environ["STIXIFY_TEST_REDIS_URL"]
+    monkeypatch.setenv("CELERY_BROKER_URL", broker_url)
     queue = f"stixify-deadline-{uuid4()}"
     connections.close_all()
 
-    with start_worker(
-        app, pool="prefork", concurrency=1, queues=[queue],
-        perform_ping_check=False, shutdown_timeout=30,
-    ):
-        process_post.apply_async(
-            (str(stixify_job.id),), queue=queue, time_limit=3, soft_time_limit=soft_limit,
-        )
-        wait_for_completion(stixify_job)
-        # A hard timeout replaces the child. Wait for useful work on the pool before shutting it down.
-        process_post.apply_async((str(recovery_job.pk),), queue=queue, time_limit=10)
-        wait_for_completion(recovery_job)
+    try:
+        # Earlier tests may have initialized the application producer pool with another broker.
+        with Celery("report-deadline-test", broker=broker_url, set_as_current=False) as worker_app:
+            report_task = worker_app.task(base=tasks.JobTask, shared=False)(process_post.run)
+            with start_worker(
+                worker_app, pool="prefork", concurrency=1, queues=[queue],
+                perform_ping_check=False, shutdown_timeout=30,
+            ):
+                report_task.apply_async(
+                    (str(stixify_job.id),), queue=queue, time_limit=3, soft_time_limit=soft_limit,
+                )
+                wait_for_completion(stixify_job)
+                # A hard timeout replaces the child. Verify it can process the next report.
+                report_task.apply_async((str(recovery_job.pk),), queue=queue, time_limit=10)
+                wait_for_completion(recovery_job)
+    finally:
+        app.set_current()
+        app.set_default()
 
     assert recovery_job.state == models.JobState.COMPLETED
     assert stixify_job.state == models.JobState.FAILED
