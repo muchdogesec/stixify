@@ -1,4 +1,5 @@
 from unittest.mock import PropertyMock
+from datetime import datetime
 import io
 from pathlib import Path
 from unittest.mock import MagicMock, patch, call
@@ -88,6 +89,7 @@ def test_process_post_job__fails(stixify_job, error):
         assert stixify_job.error == "failed to process file" + (f": {error}" if error else "")
         assert stixify_job.state == models.JobState.FAILED
         assert stixify_job.completion_time is not None
+        assert datetime.fromisoformat(stixify_job.extra["worker_started_at"]) <= stixify_job.completion_time
 
 
 @pytest.fixture
@@ -115,6 +117,8 @@ def stixify_reprocess_job(stixify_job):
 @pytest.mark.django_db
 def test_process_post_job(stixify_job, fake_stixifier_processor, caplog):
     file = stixify_job.file
+    stixify_job.extra = {"existing": "metadata"}
+    stixify_job.save(update_fields=["extra"])
 
     with (
         patch("stixify.worker.process_post.StixifyProcessor") as mock_stixify_processor_cls,
@@ -128,6 +132,9 @@ def test_process_post_job(stixify_job, fake_stixifier_processor, caplog):
         file.refresh_from_db()
         assert stixify_job.state == models.JobState.COMPLETED
         assert stixify_job.completion_time is not None
+        worker_started = datetime.fromisoformat(stixify_job.extra["worker_started_at"])
+        assert stixify_job.run_datetime <= worker_started <= stixify_job.completion_time
+        assert stixify_job.extra["existing"] == "metadata"
         mock_convert_pdf.assert_called_once()
         mock_stixify_processor_cls.assert_called_once()
         mock_stixify_processor_cls.return_value.setup.assert_called_once()
