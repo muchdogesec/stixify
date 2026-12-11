@@ -1,0 +1,24 @@
+name: Verify Stixify build signing
+on:
+  push:
+    branches: [codex/validate-stixify-provenance]
+    paths: [.github/workflows/validate-provenance.yml]
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Create synthetic fixture
+        run: printf '%s\n' 'Stixify build signing validation' > fixture.txt
+      - name: Sign and publish fixture attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: fixture.txt
+          create-storage-record: false
+      - name: Verify provenance against this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh attestation verify fixture.txt --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/validate-provenance.yml"
