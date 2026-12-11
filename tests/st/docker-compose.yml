@@ -1,7 +1,7 @@
 
 services:
   redis:
-    image: redis:alpine
+    image: public.ecr.aws/docker/library/redis:alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     ports:
       - "16379:6379"
     healthcheck:
@@ -22,7 +22,7 @@ services:
       start_period: 10s
       timeout: 10s
   pgdb2:
-    image: pgvector/pgvector:pg18-trixie
+    image: mirror.gcr.io/pgvector/pgvector:pg18-trixie@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
