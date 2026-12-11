@@ -1,6 +1,8 @@
+from contextlib import closing
 from unittest.mock import Mock
 from uuid import uuid4
 
+from arango import ArangoClient
 from kombu.exceptions import OperationalError
 import pytest
 from requests import ReadTimeout
@@ -20,12 +22,14 @@ def configured_notice(settings):
 def test_report_notice_only_runs_after_terminal_commit(
     configured_notice, monkeypatch, django_capture_on_commit_callbacks, error,
 ):
-    job = Job.objects.create(type=JobType.REPROCESS_FILES)
+    file_id = str(uuid4())
+    job = Job.objects.create(type=JobType.REPROCESS_FILES, extra={"file_ids": [file_id]})
 
-    def inspect_notice(job_id):
+    def inspect_notice(job_id, report_id):
         persisted = Job.objects.get(pk=job_id)
         assert persisted.state == (JobState.FAILED if error else JobState.COMPLETED)
         assert persisted.completion_time is not None
+        assert report_id == (None if error else f"report--{file_id}")
 
     schedule = Mock(side_effect=inspect_notice)
     monkeypatch.setattr(tasks, "schedule_hosted_completion", schedule)
@@ -33,20 +37,21 @@ def test_report_notice_only_runs_after_terminal_commit(
         tasks.finish_job(job.pk, error)
         tasks.finish_job(job.pk, error)
         schedule.assert_not_called()
-    schedule.assert_called_once_with(str(job.pk))
+    schedule.assert_called_once_with(str(job.pk), None if error else f"report--{file_id}")
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("job_type,enabled", [
     (JobType.IMPORT_FILE, False),
     (JobType.BUILD_CLUSTERS, True),
+    (JobType.REPROCESS_FILES, True),
 ])
 def test_disabled_and_non_report_jobs_do_not_schedule_notices(
     configured_notice, settings, monkeypatch, django_capture_on_commit_callbacks, job_type, enabled,
 ):
     if not enabled:
         settings.CORE_REPORT_COMPLETION_TOKEN = ""
-    job = Job.objects.create(type=job_type)
+    job = Job.objects.create(type=job_type, extra={"file_ids": [str(uuid4()), str(uuid4())]})
     schedule = Mock()
     monkeypatch.setattr(tasks, "schedule_hosted_completion", schedule)
     with django_capture_on_commit_callbacks(execute=True):
@@ -82,7 +87,60 @@ def test_notice_queue_failure_is_best_effort(monkeypatch):
     monkeypatch.setattr(report_completion.logger, "warning", warning)
     monkeypatch.setattr(report_completion.notify_hosted_completion, "apply_async", send)
     job_id = str(uuid4())
-    report_completion.schedule_hosted_completion(job_id)
+    report_completion.schedule_hosted_completion(job_id, None)
     assert send.call_args.kwargs["expires"] == 45
     assert not send.call_args.kwargs["retry"]
     warning.assert_called_once_with("Could not queue hosted completion notice for job %s", job_id)
+
+
+def test_notice_waits_for_all_graph_rows_in_a_delayed_search_view(
+    configured_notice, settings, monkeypatch,
+):
+    name = f"notice_{uuid4().hex}"
+    report_id = f"report--{uuid4()}"
+    job_id = str(uuid4())
+    settings.VIEW_NAME = name
+    with closing(ArangoClient(hosts=settings.ARANGODB_HOST_URL)) as client:
+        db = client.db(
+            f"{settings.ARANGODB_DATABASE}_database",
+            username=settings.ARANGODB_USERNAME,
+            password=settings.ARANGODB_PASSWORD,
+        )
+        vertices = db.create_collection(f"{name}_vertices")
+        edges = db.create_collection(f"{name}_edges", edge=True)
+        db.create_view(name, "arangosearch", properties={
+            "commitIntervalMsec": 0,
+            "links": {
+                vertices.name: {"includeAllFields": True},
+                edges.name: {"includeAllFields": True},
+            },
+        })
+        try:
+            report = vertices.insert({"id": report_id, "_stixify_report_id": report_id})
+            assert report_completion.report_graph_is_visible(report_id)
+            relationship_id = f"relationship--{uuid4()}"
+            edges.insert({
+                "id": relationship_id, "_from": report["_id"], "_to": report["_id"],
+                "_stixify_report_id": report_id,
+            })
+
+            def visible_ids():
+                return set(db.aql.execute(
+                    "FOR doc IN @@view SEARCH doc._stixify_report_id == @id RETURN doc.id",
+                    bind_vars={"@view": name, "id": report_id},
+                ))
+
+            assert visible_ids() == {report_id}
+
+            def send_after_visibility(*args, **kwargs):
+                assert visible_ids() == {report_id, relationship_id}
+                return Mock(status_code=204)
+
+            post = Mock(side_effect=send_after_visibility)
+            monkeypatch.setattr(report_completion.requests, "post", post)
+            report_completion.notify_hosted_completion(job_id, report_id)
+            post.assert_called_once()
+        finally:
+            db.delete_view(name)
+            db.delete_collection(edges.name)
+            db.delete_collection(vertices.name)

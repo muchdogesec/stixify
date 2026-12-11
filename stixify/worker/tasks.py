@@ -52,7 +52,16 @@ def finish_job(job_id, error=None):
             and settings.CORE_REPORT_COMPLETION_BASE_URL
             and settings.CORE_REPORT_COMPLETION_TOKEN
         ):
-            transaction.on_commit(lambda: schedule_hosted_completion(str(job.pk)), robust=True)
+            file_id = job.file_id
+            if job.type == models.JobType.REPROCESS_FILES and file_id is None:
+                files = (job.extra or {}).get("file_ids", [])
+                if len(files) == 1:
+                    file_id = files[0]
+            if file_id:
+                visible_report = f"report--{file_id}" if job.state == models.JobState.COMPLETED else None
+                transaction.on_commit(
+                    lambda: schedule_hosted_completion(str(job.pk), visible_report), robust=True,
+                )
 
     if job.state == models.JobState.FAILED and job.type == models.JobType.IMPORT_FILE:
         try:
