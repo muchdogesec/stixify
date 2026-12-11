@@ -28,17 +28,20 @@ def test_report_notice_only_runs_after_terminal_commit(
     file_id = str(file.pk)
     job = Job.objects.create(type=JobType.REPROCESS_FILES, extra={"file_ids": [file_id]})
 
+    failure = {"code": "test_failure"} if error else None
+
     def inspect_notice(job_id, report_id):
         persisted = Job.objects.get(pk=job_id)
         assert persisted.state == (JobState.FAILED if error else JobState.COMPLETED)
         assert persisted.completion_time is not None
+        assert persisted.extra.get("failure") == failure
         assert report_id == (None if error else f"report--{file_id}")
 
     schedule = Mock(side_effect=inspect_notice)
     monkeypatch.setattr(tasks, "schedule_hosted_completion", schedule)
     with django_capture_on_commit_callbacks(execute=True):
-        tasks.finish_job(job.pk, error)
-        tasks.finish_job(job.pk, error)
+        tasks.finish_job(job.pk, error, failure=failure)
+        tasks.finish_job(job.pk, error, failure={"code": "duplicate"})
         schedule.assert_not_called()
     schedule.assert_called_once_with(str(job.pk), None if error else f"report--{file_id}")
 

@@ -19,6 +19,15 @@ from stixify.worker import pdf_converter, reprocess_checkpoint
 from stixify.worker.upload_lock import upload_lock
 
 
+class ReportStageTimeout(TimeoutError):
+    @property
+    def stage(self):
+        return self.args[0]
+
+    def __str__(self):
+        return f"Report processing exceeded its deadline during {self.stage}. You can retry the report."
+
+
 @contextmanager
 def _time_stage(job_id, file_id, stage):
     started = monotonic()
@@ -27,9 +36,7 @@ def _time_stage(job_id, file_id, stage):
         yield
         succeeded = True
     except SoftTimeLimitExceeded as exc:
-        raise TimeoutError(
-            f"Report processing exceeded its deadline during {stage}. You can retry the report."
-        ) from exc
+        raise ReportStageTimeout(stage) from exc
     finally:
         logging.info(
             "Job %s file %s stage=%s elapsed_seconds=%.3f succeeded=%s",
@@ -249,6 +256,11 @@ def process_post_impl(job_id, file_id=None, *args):
         job.error = "failed to process file"
         if error:
             job.error += f": {error}"
+        job.extra = job.extra or {}
+        if isinstance(e, ReportStageTimeout):
+            job.extra.setdefault("failure", {"code": "stage_deadline_exceeded", "stage": e.stage})
+        else:
+            job.extra.setdefault("failure", {"code": "file_processing_failed"})
         if detached_reprocess:
             _update_reprocess_progress(job, file_id, job.error)
         logging.error(job.error)
