@@ -807,3 +807,11 @@ def test_checkpoint_round_trip_omits_null_model_fields(stixify_job):
     )
     assert markdown == "Processed text"
     assert isinstance(restored, Txt2StixData)
+
+
+@pytest.mark.parametrize("stored,expected", [(False, False), (True, True), ("False", False), ("True", True)])
+def test_reprocess_reads_current_and_legacy_boolean_values(stored, expected):
+    from stixify.worker.process_post import _reprocess_skips_extraction
+
+    job = models.Job(extra={"skip_extraction": stored})
+    assert _reprocess_skips_extraction(job) is expected
