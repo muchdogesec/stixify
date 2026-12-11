@@ -996,3 +996,34 @@ def test_pdf_provider_billing_limit_records_safe_terminal_failure(stixify_job, s
     assert stixify_job.extra["failure"] == {"code": "pdf_provider_billing_limit", "stage": "file2txt"}
     assert "provider budget" in stixify_job.error
     assert "raw provider error" not in stixify_job.error
+
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("route", ["marker-request", "marker-poll", "fast"])
+def test_pdf_provider_timeout_records_safe_terminal_failure(stixify_job, settings, route):
+    from file2txt.parsers.marker_file_parser import MarkerAPIError
+    from requests.exceptions import ReadTimeout
+    from stixify.worker.pdf_fallback_budget import PDFProviderTimeout
+
+    report = stixify_job.file
+    report.mode = "pdf"
+    report.save(update_fields=["mode"])
+    settings.LOCAL_PDF_PROFILE_IDS = {str(report.profile_id)} if route == "fast" else set()
+    marker_error = MarkerAPIError("Timed out waiting for Marker conversion")
+    if route == "marker-request":
+        marker_error = MarkerAPIError("Marker POST request timed out")
+        marker_error.__cause__ = ReadTimeout("internal request URL")
+    with (
+        patch("stixify.worker.process_post.StixifyProcessor") as processor,
+        patch("stixify.worker.local_pdf.convert_opted_in_pdf", side_effect=PDFProviderTimeout()),
+    ):
+        processor.return_value.profile = report.profile
+        processor.return_value.file2txt.side_effect = marker_error
+        process_post.si(stixify_job.id).delay()
+
+    stixify_job.refresh_from_db()
+    assert stixify_job.state == models.JobState.FAILED
+    assert stixify_job.extra["failure"] == {"code": "pdf_provider_timeout", "stage": "file2txt"}
+    assert "provider did not respond" in stixify_job.error
+    assert "internal request URL" not in stixify_job.error
