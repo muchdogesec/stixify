@@ -179,6 +179,43 @@ def test_paid_parser_checks_the_budget_before_network_access(tmp_path, monkeypat
     network.__enter__.return_value.post.assert_not_called()
 
 
+def test_fast_poll_deadline_keeps_the_reservation_without_resubmitting(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, Mock
+
+    from stixify.worker import local_pdf
+    from stixify.worker.pdf_fallback_budget import PDFProviderTimeout
+
+    file_path = tmp_path / "fixture.pdf"
+    file_path.write_bytes(b"%PDF-1.4")
+    monkeypatch.setenv("MARKER_API_KEY", "fixture")
+    network = MagicMock()
+    api = network.__enter__.return_value
+    api.post.return_value.json.return_value = {
+        "status": "processing",
+        "request_check_url": "https://www.datalab.to/status/fixture",
+    }
+    api.get.return_value.json.return_value = {"status": "processing"}
+    reserve = Mock()
+    reconcile = Mock()
+    monkeypatch.setattr(local_pdf.requests, "Session", Mock(return_value=network))
+    monkeypatch.setattr(local_pdf, "reserve_pdf_fallback", reserve)
+    monkeypatch.setattr(local_pdf, "reconcile_pdf_fallback", reconcile)
+    monkeypatch.setattr(local_pdf, "sleep", Mock())
+    monkeypatch.setattr(local_pdf, "monotonic", Mock(side_effect=(0, 170, 172, 178)))
+
+    job_id, file_id = uuid4(), uuid4()
+    parser = local_pdf.FastPDFParser(
+        file_path, "pdf", False, None, local=[None], job_id=job_id, file_id=file_id,
+    )
+    with pytest.raises(PDFProviderTimeout, match="provider did not respond"):
+        parser.extract_text()
+
+    api.post.assert_called_once()
+    api.get.assert_called_once()
+    reserve.assert_called_once_with(job_id, file_id, 1)
+    reconcile.assert_not_called()
+
+
 def test_fast_markdown_keeps_numbered_page_provenance():
     from stixify.worker.local_pdf import _split_fast_pages
 

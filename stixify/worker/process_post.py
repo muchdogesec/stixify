@@ -12,6 +12,7 @@ from dogesec_commons.stixifier.models import Profile
 from dogesec_commons.stixifier.stixifier import ReportProperties, StixifyProcessor
 from file2txt.parsers.marker_file_parser import MarkerAPIError
 from openai import NotFoundError
+from requests.exceptions import Timeout as RequestTimeout
 from txt2stix.ai_extractor.usage import collect_provider_usage
 from txt2stix.utils import Txt2StixData
 
@@ -19,7 +20,9 @@ from stixify.web import models
 from stixify.web.models import File, Job
 from stixify.web.values.values import collect_object_values, replace_object_values
 from stixify.worker import pdf_converter, reprocess_checkpoint
-from stixify.worker.pdf_fallback_budget import PDFConversionBudgetExceeded, PDFProviderBillingLimit
+from stixify.worker.pdf_fallback_budget import (
+    PDFConversionBudgetExceeded, PDFProviderBillingLimit, PDFProviderTimeout,
+)
 from stixify.worker.upload_lock import upload_lock
 
 
@@ -181,8 +184,14 @@ def _process_file(processor, job, file):
                     try:
                         processor.file2txt()
                     except MarkerAPIError as exc:
-                        if file.mode == "pdf" and str(exc).startswith("HTTP 402:"):
-                            raise PDFProviderBillingLimit() from None
+                        if file.mode == "pdf":
+                            if (
+                                isinstance(exc.__cause__, RequestTimeout)
+                                or str(exc) == "Timed out waiting for Marker conversion"
+                            ):
+                                raise PDFProviderTimeout() from exc
+                            if str(exc).startswith("HTTP 402:"):
+                                raise PDFProviderBillingLimit() from None
                         raise
             if fingerprint is not None:
                 reprocess_checkpoint.save_checkpoint(file, job, fingerprint, processor.output_md)
@@ -369,6 +378,8 @@ def process_post_impl(job_id, file_id=None, *args):
             job.extra.setdefault("failure", {"code": "stage_deadline_exceeded", "stage": e.stage})
         elif isinstance(e, ReportModelUnavailable):
             job.extra.setdefault("failure", {"code": "model_unavailable", "stage": "txt2stix"})
+        elif isinstance(e, PDFProviderTimeout):
+            job.extra.setdefault("failure", {"code": "pdf_provider_timeout", "stage": "file2txt"})
         elif isinstance(e, PDFProviderBillingLimit):
             job.extra.setdefault("failure", {"code": "pdf_provider_billing_limit", "stage": "file2txt"})
         elif isinstance(e, PDFConversionBudgetExceeded):

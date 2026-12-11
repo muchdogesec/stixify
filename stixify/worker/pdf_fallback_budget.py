@@ -17,6 +17,11 @@ class PDFProviderBillingLimit(RuntimeError):
         return "Paid PDF conversion has reached its provider budget. Retry later or contact support."
 
 
+class PDFProviderTimeout(TimeoutError):
+    def __str__(self):
+        return "The PDF conversion provider did not respond before its deadline. Try again later."
+
+
 @transaction.atomic
 def reserve_pdf_fallback(job_id, file_id, pages):
     if pages <= 0:

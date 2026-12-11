@@ -13,7 +13,9 @@ from file2txt.converter import Fanger
 from file2txt.parsers.core import BaseParser
 from file2txt.parsers.marker_file_parser import MarkerAPIError, MarkerPdfFileParser, split_marker_pages
 
-from .pdf_fallback_budget import PDFProviderBillingLimit, reconcile_pdf_fallback, reserve_pdf_fallback
+from .pdf_fallback_budget import (
+    PDFProviderBillingLimit, PDFProviderTimeout, reconcile_pdf_fallback, reserve_pdf_fallback,
+)
 
 
 LOCAL_PDF_CHECKPOINT_VERSION = "kreuzberg-4.10.4+datalab-fast-subset-v2"
@@ -203,7 +205,7 @@ class FastPDFParser(MarkerPdfFileParser):
                 if payload.get("success") is False or payload.get("status") in {"failed", "error", "canceled"}:
                     raise MarkerAPIError("Datalab Fast could not complete the PDF")
                 if deadline - monotonic() <= 3:
-                    raise MarkerAPIError("Timed out waiting for Datalab Fast")
+                    raise PDFProviderTimeout()
                 if status_url is None:
                     status_url = payload["request_check_url"]
                     parsed = urlsplit(status_url)
@@ -278,6 +280,8 @@ def convert_opted_in_pdf(processor, job_id, file_id, vision_key):
         )
         try:
             output = parser.convert(processed_image_base_url=processor.processed_image_base_url)
+        except requests.Timeout as exc:
+            raise PDFProviderTimeout() from exc
         except requests.RequestException as exc:
             if exc.response is not None and exc.response.status_code == 402:
                 raise PDFProviderBillingLimit() from None
