@@ -10,13 +10,13 @@ services:
       retries: 5
       timeout: 5s
   arangodb:
-    image: arangodb/arangodb
+    image: arangodb:3.12.12@sha256:ae1ce5af4783e008d359daaa963559aa4e32a5bd9ea54e2304f5b3adbc88c4aa
     environment:
       ARANGO_ROOT_PASSWORD: ${ARANGODB_PASSWORD}
     ports:
       - "18529:8529"
     healthcheck:
-      test: ["CMD-SHELL", 'curl -u "$ARANGODB_USERNAME:$ARANGODB_PASSWORD" localhost:8529/_api ']
+      test: ["CMD-SHELL", 'arangosh --server.username root --server.password "$$ARANGO_ROOT_PASSWORD" --javascript.execute-string "db._version()"']
       interval: 10s
       retries: 5
       start_period: 10s
