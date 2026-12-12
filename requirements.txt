@@ -111,7 +111,7 @@ distro==1.9.0
     #   anthropic
     #   google-genai
     #   openai
-django==5.2.17
+django==5.2.20
     # via
     #   -r requirements.in
     #   django-cors-headers
@@ -136,13 +136,13 @@ djangorestframework==3.18.2
     #   drf-spectacular
 docstring-parser==0.17.0
     # via anthropic
-dogesec-commons[stixifier] @ https://files.pythonhosted.org/packages/9f/58/0d63b55fdb2ce48262bb4995de9ad5d184b7a40143577dc1f2030d2a0c97/dogesec_commons-1.5.10-py3-none-any.whl#sha256=21d7c2ed35c0bdcba4ed12fd8758552797b6856e2443f8db20bfcf6702bcb9c0
+dogesec-commons[stixifier]==1.5.10
     # via -r requirements.in
 drf-spectacular==0.29.0
     # via
     #   -r requirements.in
     #   dogesec-commons
-file2txt @ https://files.pythonhosted.org/packages/dc/73/a1e08c40171fa127901738199aa14d91339bd1c0de1eb7d41326f073f206/file2txt-1.1.2-py3-none-any.whl#sha256=71935d8c54dad7b079c412df25e5258f07dee0ad88cb98cf76f537551f532d31
+file2txt==1.1.2
     # via
     #   -r requirements.in
     #   dogesec-commons
@@ -455,10 +455,10 @@ pyee==13.0.1
     # via playwright
 pyjwt==2.15.0
     # via python-arango
-pypdf==7.3.1
-    # via -r requirements.in
 pyparsing==3.3.2
     # via httplib2
+pypdf==7.3.1
+    # via -r requirements.in
 python-arango==8.3.0
     # via
     #   dogesec-commons
@@ -612,7 +612,7 @@ tqdm==4.67.3
     #   transformers
 transformers==4.57.6
     # via llama-index-llms-openai-like
-txt2stix[llms] @ https://github.com/muchdogesec/txt2stix/releases/download/1.8.27/txt2stix-1.8.27-py3-none-any.whl#sha256=41d90c0500682b9eb5b3931a15fdc19f52a05c279556a9a2e9466165bc41ae2b
+txt2stix[llms]==1.8.27
     # via
     #   -r requirements.in
     #   dogesec-commons
