@@ -1,6 +1,7 @@
 import logging
 import os
 from django.conf import settings
+from django.db.models import Q
 from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
 from django.db import models
@@ -244,23 +245,20 @@ class File(CommonSTIXProps):
         if not file.embedding:
             return []
 
-        files_qs = (
-            File.objects.exclude(pk=file.pk).exclude(embedding=None)
-            .select_related("embedding")
+        owners = [file.identity_id] if visible_to is None else visible_to
+        similar_files = (
+            File.objects.exclude(pk=file.pk)
+            .exclude(embedding=None)
+            .filter(
+                Q(tlp_level__in=[TLP_Levels.GREEN, TLP_Levels.CLEAR])
+                | Q(identity_id__in=owners)
+            )
+            .annotate(distance=CosineDistance("embedding__embedding", file.embedding.embedding))
+            .order_by("distance", "pk")[:5]
         )
-        # get top 5 most similar posts based on embedding similarity, excluding self
-        similar_files = files_qs.annotate(
-            distance=CosineDistance("embedding__embedding", file.embedding.embedding)
-        ).order_by("distance")[:100]  # get top 100 similar files to filter by permissions and shared topics before returning top 5
 
         results = []
         for sfile in similar_files:
-            owners = visible_to or [file.identity_id]
-            if sfile.tlp_level not in [TLP_Levels.GREEN, TLP_Levels.CLEAR] and file.identity_id not in owners:
-                # skipping, user cannot see this file
-                continue
-            if len(results) >= 5:
-                break
             results.append(
                 {
                     "id": sfile.id,

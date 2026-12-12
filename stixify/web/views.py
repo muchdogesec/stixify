@@ -587,9 +587,7 @@ class FileView(
         obj = self.get_object()
         if not obj.embedding:
             raise exceptions.NotFound({"error": "No embedding for this file"})
-        visible_to = None
-        if "visible_to" in request.query_params:
-            visible_to = set(request.query_params["visible_to"].split(","))
+        visible_to = set(filter(None, request.query_params.get("visible_to", "").split(",")))
         similar_files = obj.similar_posts(visible_to=visible_to)
         return Response(SimilarFileSerializer(similar_files, many=True).data)
     
