@@ -321,3 +321,57 @@ def test_public_clustering_input_excludes_private_and_detached_embeddings(posts_
     File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.RED)
     DocumentEmbedding.objects.create(text="Detached embedding", embedding=VEC1)
     assert list(public_embeddings().values_list("pk", flat=True)) == [uuid.UUID(data["emb2"].pk)]
+
+
+@pytest.mark.django_db
+def test_topic_model_refits_after_public_training_input_is_revoked(tmp_path, posts_with_clusters):
+    import joblib
+
+    from stixify.classifier.tasks import _load_reusable_model
+
+    first, _, data = posts_with_clusters
+    path = tmp_path / "model"
+    joblib.dump({
+        "label_to_cluster_id": {0: str(data["cluster1"].pk)},
+        "training_document_ids": [uuid.UUID(data["emb1"].pk)],
+    }, path)
+    assert _load_reusable_model(path) is not None
+
+    File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.AMBER)
+    assert _load_reusable_model(path) is None
+
+
+@pytest.mark.django_db
+def test_topic_preview_counts_candidates_without_publishing_or_labelling(settings, posts_with_clusters):
+    from stixify.classifier.tasks import preview_topic_clusters
+
+    settings.CLASSIFIER_MAX_LABEL_CALLS = 1
+    before = Cluster.objects.count()
+    with (
+        patch("stixify.classifier.tasks.hdbscan.HDBSCAN") as hdbscan,
+        patch("stixify.classifier.tasks._label_cluster") as provider,
+    ):
+        hdbscan.return_value.fit_predict.return_value = [0, -1]
+        assert preview_topic_clusters(min_cluster_size=2) == {
+            "public_embeddings": 2, "proposed_topics": 1, "unassigned_reports": 1,
+            "provider_calls_required": 1, "provider_call_limit": 1,
+        }
+        provider.assert_not_called()
+    assert Cluster.objects.count() == before
+
+
+@pytest.mark.django_db
+def test_topic_build_keeps_previous_topics_when_label_budget_is_exceeded(settings, tmp_path, posts_with_clusters):
+    from stixify.classifier.tasks import _run_full_clustering
+
+    settings.CLASSIFIER_MAX_LABEL_CALLS = 0
+    before = Cluster.objects.count()
+    with (
+        patch("stixify.classifier.tasks.hdbscan.HDBSCAN") as hdbscan,
+        patch("stixify.classifier.tasks._label_cluster") as provider,
+    ):
+        hdbscan.return_value.fit_predict.return_value = [0, 0]
+        with pytest.raises(RuntimeError, match="configured limit is 0"):
+            _run_full_clustering(tmp_path / "model", min_cluster_size=2, workers=1)
+        provider.assert_not_called()
+    assert Cluster.objects.count() == before

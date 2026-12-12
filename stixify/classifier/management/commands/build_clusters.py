@@ -1,9 +1,7 @@
-
 from django.core.management.base import BaseCommand
 
 from stixify.classifier import tasks
-from stixify.web import models
-import uuid
+import json
 
 import logging
 logging.basicConfig()
@@ -13,6 +11,11 @@ class Command(BaseCommand):
     help = "Run HDBSCAN clustering once within a tracked Job context."
 
     def add_arguments(self, parser):
+        parser.add_argument(
+            "--preview",
+            action="store_true",
+            help="Count candidate topics and required label calls without publishing or calling a provider.",
+        )
         parser.add_argument(
             "--force",
             action="store_true",
@@ -27,6 +30,10 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        if options["preview"]:
+            self.stdout.write(json.dumps(tasks.preview_topic_clusters()))
+            return
+
         force = options["force"]
         workers = options["workers"]
 

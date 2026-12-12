@@ -1,4 +1,5 @@
 import os
+from tempfile import NamedTemporaryFile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, List
 
@@ -25,6 +26,36 @@ def public_embeddings():
     )
 
 
+def _load_reusable_model(model_path):
+    if not os.path.exists(model_path):
+        return None
+    saved = joblib.load(model_path)
+    training_ids = set(saved.get("training_document_ids", ()))
+    if not training_ids:
+        return None
+    public_training_ids = set(
+        public_embeddings().filter(pk__in=training_ids).values_list("pk", flat=True)
+    )
+    if training_ids != public_training_ids:
+        return None
+    cluster_ids = set(saved["label_to_cluster_id"].values())
+    if Cluster.objects.filter(pk__in=cluster_ids, public_member_count__gt=0).count() != len(cluster_ids):
+        return None
+    return saved
+
+
+def _save_topic_model(model_path, artifact):
+    directory = os.path.dirname(os.path.abspath(model_path))
+    with NamedTemporaryFile(dir=directory, prefix=".topic-model-", delete=False) as temp:
+        pending_path = temp.name
+    try:
+        joblib.dump(artifact, pending_path)
+        os.replace(pending_path, model_path)
+    finally:
+        if os.path.exists(pending_path):
+            os.unlink(pending_path)
+
+
 class ClusteringCancelled(Exception):
     pass
 
@@ -47,50 +78,54 @@ def run_clustering(
     """
     model_path = settings.CLASSIFIER_MODEL_PATH + ".public-v1"
 
-    full_run = force or not os.path.exists(model_path)
-    print(f"Starting {'full' if full_run else 'incremental'} clustering run (force={force}) with min_cluster_size={min_cluster_size} and workers={workers}")
+    saved = None if force else _load_reusable_model(model_path)
+    print(f"Starting {'full' if saved is None else 'incremental'} clustering run (force={force}) with min_cluster_size={min_cluster_size} and workers={workers}")
 
     if should_cancel and should_cancel():
         raise ClusteringCancelled("clustering cancelled before start")
 
-    if full_run:
+    if saved is None:
         _run_full_clustering(model_path, min_cluster_size, workers, should_cancel)
     else:
-        _run_incremental_clustering(model_path, workers, should_cancel)
+        _run_incremental_clustering(model_path, saved, workers, should_cancel)
+
+
+def _fit_public_topics(min_cluster_size, should_cancel=None):
+    if should_cancel and should_cancel():
+        raise ClusteringCancelled("clustering cancelled before fit")
+
+    rows = list(public_embeddings().order_by("pk").values_list("pk", "embedding"))
+    ids = [pk for pk, _ in rows]
+    if len(rows) < min_cluster_size:
+        return None, ids, {}
+
+    clusterer = hdbscan.HDBSCAN(min_cluster_size=min_cluster_size, prediction_data=True)
+    labels = clusterer.fit_predict(np.asarray([vector for _, vector in rows], dtype=float))
+    groups: dict[int, list] = {}
+    for doc_id, label in zip(ids, labels):
+        if label != -1:
+            groups.setdefault(int(label), []).append(doc_id)
+    return clusterer, ids, groups
+
+
+def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE):
+    _, ids, groups = _fit_public_topics(min_cluster_size)
+    return {
+        "public_embeddings": len(ids),
+        "proposed_topics": len(groups),
+        "unassigned_reports": len(ids) - sum(map(len, groups.values())),
+        "provider_calls_required": len(groups),
+        "provider_call_limit": settings.CLASSIFIER_MAX_LABEL_CALLS,
+    }
 
 
 def _run_full_clustering(model_path: str, min_cluster_size: int, workers: int, should_cancel=None):
     """Fit HDBSCAN on public embeddings, persist model, recreate clusters."""
-    qs = public_embeddings()
-    count = qs.count()
-    print(f"Full clustering run: {count} documents with embeddings")
-
-    if count == 0:
-        print("No embeddings available for clustering — skipping.")
+    clusterer, ids, label_to_members = _fit_public_topics(min_cluster_size, should_cancel)
+    if clusterer is None:
+        print("Too few public embeddings to fit a topic model")
         return
-
-    if should_cancel and should_cancel():
-        raise ClusteringCancelled("clustering cancelled before fit")
-
-    vecs = []
-    ids = []
-    for d in qs:
-        vecs.append(np.array(d.embedding, dtype=float))
-        ids.append(d.pk)
-
-    X = np.vstack(vecs)
-    try:
-        clusterer = hdbscan.HDBSCAN(min_cluster_size=min_cluster_size, prediction_data=True)
-        labels = clusterer.fit_predict(X)
-    except Exception as e:
-        print(f"HDBSCAN failed: {e}")
-        raise
-
-    label_to_members: dict[int, list] = {}
-    for doc_id, label in zip(ids, labels):
-        if label == -1:
-            continue
-        label_to_members.setdefault(int(label), []).append(doc_id)
+    _check_label_budget(len(label_to_members))
 
     # Snapshot old clusters for deferred deletion
     old_cluster_ids = list(Cluster.objects.values_list("pk", flat=True))
@@ -106,10 +141,11 @@ def _run_full_clustering(model_path: str, min_cluster_size: int, workers: int, s
     _label_clusters(clusters, workers, should_cancel)
 
     # Persist the fitted model and label→UUID map
-    joblib.dump(
-        {"clusterer": clusterer, "label_to_cluster_id": label_to_cluster_id},
-        model_path,
-    )
+    _save_topic_model(model_path, {
+        "clusterer": clusterer,
+        "label_to_cluster_id": label_to_cluster_id,
+        "training_document_ids": ids,
+    })
     print(f"Saved clusterer to {model_path}")
 
     # Publish only after all labels are available. Legacy clusters have no provenance.
@@ -118,6 +154,13 @@ def _run_full_clustering(model_path: str, min_cluster_size: int, workers: int, s
             Cluster.objects.filter(pk=label_to_cluster_id[label]).update(public_member_count=len(member_ids))
         Cluster.objects.filter(pk__in=old_cluster_ids).delete()
     print(f"Full clustering complete: {len(label_to_members)} clusters created")
+
+def _check_label_budget(count):
+    if count > settings.CLASSIFIER_MAX_LABEL_CALLS:
+        raise RuntimeError(
+            f"Topic build needs {count} label calls; configured limit is {settings.CLASSIFIER_MAX_LABEL_CALLS}"
+        )
+
 
 def _label_clusters(clusters: list[Cluster], workers: int, should_cancel=None):
     with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -148,7 +191,7 @@ def new_cluster(member_ids: list) -> Cluster:
     cluster.members.add(*DocumentEmbedding.objects.filter(pk__in=member_ids))
     return cluster
 
-def _run_incremental_clustering(model_path: str, workers: int, should_cancel=None):
+def _run_incremental_clustering(model_path: str, saved: dict, workers: int, should_cancel=None):
     """Assign new embeddings to existing clusters using approximate_predict."""
     last_cluster = Cluster.objects.filter(public_member_count__isnull=False).order_by("-created_at").first()
 
@@ -166,7 +209,6 @@ def _run_incremental_clustering(model_path: str, workers: int, should_cancel=Non
     if should_cancel and should_cancel():
         raise ClusteringCancelled("clustering cancelled before incremental predict")
 
-    saved = joblib.load(model_path)
     clusterer: hdbscan.HDBSCAN = saved["clusterer"]
     label_to_cluster_id: dict[int, str] = saved["label_to_cluster_id"]
 
@@ -189,6 +231,7 @@ def _run_incremental_clustering(model_path: str, workers: int, should_cancel=Non
             continue
         label_to_new_members.setdefault(int(label), []).append(doc)
 
+    _check_label_budget(len(set(label_to_new_members) - set(label_to_cluster_id)))
     updated = False
     new_clusters = []
     for label, new_docs in label_to_new_members.items():
@@ -214,10 +257,7 @@ def _run_incremental_clustering(model_path: str, workers: int, should_cancel=Non
             _label_clusters(new_clusters, workers=workers, should_cancel=should_cancel)
 
     if updated:
-        joblib.dump(
-            {"clusterer": clusterer, "label_to_cluster_id": label_to_cluster_id},
-            model_path,
-        )
+        _save_topic_model(model_path, saved)
         print(f"Updated model saved to {model_path}")
 
     print(f"Incremental clustering complete: updated {len(label_to_new_members)} clusters")
