@@ -136,7 +136,7 @@ djangorestframework==3.18.2
     #   drf-spectacular
 docstring-parser==0.17.0
     # via anthropic
-dogesec-commons[stixifier]==1.5.10
+dogesec-commons[stixifier] @ https://github.com/muchdogesec/dogesec_commons/releases/download/1.5.11/dogesec_commons-1.5.11-py3-none-any.whl#sha256=7332e7d2ea04897671f8f86eac745c0c48e0e3befb3a2edfdd59f8dc4e515691
     # via -r requirements.in
 drf-spectacular==0.29.0
     # via
