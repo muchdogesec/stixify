@@ -1,3 +1,6 @@
+from hashlib import sha256
+
+from django.core.management import call_command
 import json
 import re
 import socket
@@ -44,6 +47,8 @@ def test_create(client, stixifier_profile, api_schema, identity):
         assert job.extra["input_size_band"] == "under-1-mib"
         assert resp.data["extra"]["input_size_band"] == "under-1-mib"
         assert resp.data["file"]["id"] == "567681d6-2817-4d84-84fb-87b2f059b92e"
+        assert file.original_sha256 == sha256(b"file content").hexdigest()
+        assert "original_sha256" not in resp.data["file"]
         assert file.file.read() == b"file content"
         resp.wsgi_request.FILES.clear()
         api_schema['/api/v1/files/']['POST'].validate_response(Transport.get_st_response(resp))
@@ -213,6 +218,8 @@ def test_create_mhtml_pdf(client, stixifier_profile, api_schema, identity):
         resp = client.post("/api/v1/files/", data=payload)
         assert resp.status_code == 201, resp.content
         file = models.File.objects.get(pk="567681d6-2817-4d84-84fb-87b2f059b92e")
+        assert file.original_sha256 == sha256(b"file content").hexdigest()
+        assert "original_sha256" not in resp.data["file"]
         assert file.file.read() == b"file content"
         assert file.pdf_file.read() == b"pdf bytes"
         mock_convert_mhtml_to_pdf.assert_called_once()
@@ -834,3 +841,23 @@ def test_reprocess_files_validates_skip_extraction_for_entire_batch(
     assert str(more_files[1].id) in str(
         json.loads(response.content)["details"]["file_ids"]
     )
+
+
+@pytest.mark.django_db
+def test_backfill_original_sha256_uses_retained_files_and_resumes(more_files):
+    reports = list(models.File.objects.filter(pk__in=[f.pk for f in more_files]).order_by("pk"))
+    first, second, third = reports
+    second.original_sha256 = sha256(b"previously recorded").hexdigest()
+    second.save(update_fields=["original_sha256"])
+
+    output = io.StringIO()
+    call_command("backfill_original_sha256", limit=1, stdout=output)
+    assert f"Resume with --after {first.pk}" in output.getvalue()
+    call_command("backfill_original_sha256", after=first.pk, limit=1)
+
+    for report in reports:
+        report.refresh_from_db()
+    for report in (first, third):
+        with report.file.open("rb") as original:
+            assert report.original_sha256 == sha256(original.read()).hexdigest()
+    assert second.original_sha256 == sha256(b"previously recorded").hexdigest()
