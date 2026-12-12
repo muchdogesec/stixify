@@ -83,6 +83,22 @@ The webserver (Django) should now be running on: http://127.0.0.1:8004/
 
 You can access the Swagger UI for the API in a browser at: http://127.0.0.1:8004/api/schema/swagger-ui/
 
+## Reconcile CVEs
+
+When Vulmatch confirms a CVE is missing, Stixify stores a report-scoped
+STIX Vulnerability marked `x_txt2stix_provisional`. The daily Celery Beat job
+retries pending lookups, imports the canonical Vulnerability when available,
+and updates the report, its relationships, and its search index.
+
+Check existing reports for missing CVE objects with a dry run.
+
+```bash
+python manage.py reconcile_cves --dry-run
+```
+
+Use `--report-id <uuid>` to scope a pilot to one report. Run the command
+without `--dry-run` to apply repairs using saved extractions.
+
 ## Contributing notes
 
 Stixify is made up of different core external components that support most of its functionality.

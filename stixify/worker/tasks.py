@@ -236,6 +236,13 @@ def update_knowledgebase(job_id):
 
 
 @shared_task
+def reconcile_provisional_cves():
+    from stixify.worker.cve_reconciliation import reconcile_cves
+
+    return reconcile_cves()
+
+
+@shared_task
 def auto_refresh_statistics_data():
     build_data_and_add_to_cache(timezone.now())
 
