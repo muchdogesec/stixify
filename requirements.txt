@@ -136,7 +136,7 @@ djangorestframework==3.18.2
     #   drf-spectacular
 docstring-parser==0.17.0
     # via anthropic
-dogesec-commons[stixifier]==1.5.9
+dogesec-commons[stixifier]==1.5.10
     # via -r requirements.in
 drf-spectacular==0.29.0
     # via
@@ -612,7 +612,7 @@ tqdm==4.67.3
     #   transformers
 transformers==4.57.6
     # via llama-index-llms-openai-like
-txt2stix[llms] @ https://files.pythonhosted.org/packages/ad/ea/d64552f883b78cfbbf215fd03f6716bd49b3ea2cf3efbd093b81c351d609/txt2stix-1.8.22-py3-none-any.whl#sha256=e01caaff612412606227db75495dcfc23cdf1703326f1475234a15095cebd498
+txt2stix[llms]==1.8.26
     # via
     #   -r requirements.in
     #   dogesec-commons
