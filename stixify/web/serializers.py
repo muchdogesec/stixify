@@ -175,6 +175,12 @@ class FileSerializer(serializers.ModelSerializer):
         return super().create(validated_data)
 
 
+class ExactFileMatchSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = File
+        fields = ["id"]
+
+
 class FilePatchSerializer(FileSerializer):
     class Meta:
         model = File

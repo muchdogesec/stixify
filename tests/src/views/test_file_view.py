@@ -861,3 +861,42 @@ def test_backfill_original_sha256_uses_retained_files_and_resumes(more_files):
         with report.file.open("rb") as original:
             assert report.original_sha256 == sha256(original.read()).hexdigest()
     assert second.original_sha256 == sha256(b"previously recorded").hexdigest()
+
+
+@pytest.mark.django_db
+def test_exact_matches_require_public_completed_reports_with_identical_bytes(client, more_files):
+    source, candidate, same_identity = more_files
+    candidate.identity = models.Identity.objects.create(
+        id="identity--12345678-1234-4234-8234-123456789abc",
+        stix={"name": "Other team"},
+    )
+    digest = sha256(b"identical original bytes").hexdigest()
+    for report in more_files:
+        report.original_sha256 = digest
+        report.tlp_level = models.TLP_Levels.CLEAR
+        report.save(update_fields=["identity", "original_sha256", "tlp_level"])
+    models.Job.objects.create(file=source, state=models.JobState.COMPLETED)
+    models.Job.objects.create(file=same_identity, state=models.JobState.COMPLETED)
+    job = models.Job.objects.create(file=candidate)
+
+    url = f"/api/v1/files/{source.pk}/exact_matches/"
+    assert client.get(url).json() == []
+    job.state = models.JobState.COMPLETED
+    job.save(update_fields=["state"])
+    assert client.get(url).json() == [{"id": str(candidate.pk)}]
+
+    models.File.objects.filter(pk=candidate.pk).update(tlp_level=models.TLP_Levels.AMBER)
+    assert client.get(url).json() == []
+    models.File.objects.filter(pk=candidate.pk).update(
+        tlp_level=models.TLP_Levels.GREEN, original_sha256=sha256(b"other bytes").hexdigest(),
+    )
+    assert client.get(url).json() == []
+    models.File.objects.filter(pk=candidate.pk).update(original_sha256=digest)
+    assert client.get(url).json() == [{"id": str(candidate.pk)}]
+
+    models.File.objects.filter(pk=source.pk).update(tlp_level=models.TLP_Levels.RED)
+    assert client.get(url).json() == []
+    models.File.objects.filter(pk=source.pk).update(
+        tlp_level=models.TLP_Levels.CLEAR, original_sha256=None,
+    )
+    assert client.get(url).json() == []
