@@ -66,3 +66,31 @@ def test_topic_build_command_passes_reviewed_pairs_to_preview(tmp_path):
         call_command("build_clusters", preview=True, evaluation_file=manifest, stdout=output)
     preview.assert_called_once_with(reviewed_pairs=[(first, second, "same_incident")])
     assert json.loads(output.getvalue()) == {"reviewed": True}
+
+
+def test_reviewed_preview_compares_bounded_fits_on_the_same_public_snapshot():
+    from unittest.mock import patch
+
+    import numpy as np
+
+    from stixify.classifier.tasks import preview_topic_clusters
+
+    ids = [uuid4() for _ in range(4)]
+    vectors = np.eye(4)
+    pairs = parse((ids[0], ids[1], "same_incident"), (ids[0], ids[2], "different_incident"))
+    with (
+        patch("stixify.classifier.tasks._public_topic_inputs", return_value=(ids, vectors)) as inputs,
+        patch("stixify.classifier.tasks.hdbscan.HDBSCAN") as fit,
+        patch("stixify.classifier.tasks._label_cluster") as provider,
+    ):
+        fit.return_value.fit_predict.side_effect = [[-1, -1, 0, 0], [0, 0, 0, 0], [0, 0, 1, 1], [0, 0, 1, 1]]
+        result = preview_topic_clusters(min_cluster_size=4, reviewed_pairs=pairs)
+
+    inputs.assert_called_once()
+    provider.assert_not_called()
+    assert all(call.args[0] is vectors for call in fit.return_value.fit_predict.call_args_list)
+    assert all(not call.kwargs["prediction_data"] for call in fit.call_args_list)
+    assert result["evaluation"]["same_incident_missed"] == 1
+    assert [fit["evaluation"]["same_incident_grouped"] for fit in result["alternative_fits"]] == [1, 1, 1]
+    assert [fit["evaluation"]["different_incident_merged"] for fit in result["alternative_fits"]] == [1, 0, 0]
+    assert [fit["provider_calls_required"] for fit in result["alternative_fits"]] == [1, 2, 2]
