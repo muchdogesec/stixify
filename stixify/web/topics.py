@@ -1,7 +1,7 @@
 import textwrap
 import uuid
 
-from django.db.models import Count
+from django.db.models import Count, F, Q
 from django_filters.rest_framework import FilterSet, filters
 from drf_spectacular.utils import extend_schema, extend_schema_field, extend_schema_view
 from rest_framework import decorators, mixins, status, viewsets, serializers
@@ -21,7 +21,7 @@ class TopicBaseSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Cluster
-        exclude = ["members", "created_at"]
+        exclude = ["members", "created_at", "public_member_count"]
 
 
 class TopicSerializer(TopicBaseSerializer):
@@ -43,7 +43,10 @@ class TopicDetailSerializer(TopicSerializer):
     @extend_schema_field(TopicPostSerializer(many=True))
     def get_files(self, obj):
         files = (
-            models.File.objects.filter(embedding__in=obj.members.all())
+            models.File.objects.filter(
+                embedding__in=obj.members.all(),
+                tlp_level__in=(models.TLP_Levels.CLEAR, models.TLP_Levels.GREEN),
+            )
             .distinct()
         )
         return TopicPostSerializer(files, many=True).data
@@ -130,10 +133,17 @@ class TopicView(
         )
 
     def get_queryset(self):
-        qs = Cluster.objects.annotate(
-            files_count=Count("members__file", distinct=True),
-        ).exclude(label="")
-        return qs
+        return (
+            Cluster.objects.annotate(
+                files_count=Count(
+                    "members__file",
+                    filter=Q(members__file__tlp_level__in=(models.TLP_Levels.CLEAR, models.TLP_Levels.GREEN)),
+                    distinct=True,
+                ),
+            )
+            .filter(public_member_count__gt=0, public_member_count=F("files_count"))
+            .exclude(label="")
+        )
 
     def get_serializer_class(self):
         if self.action == "retrieve":

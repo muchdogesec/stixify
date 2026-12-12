@@ -26,6 +26,7 @@ class Cluster(models.Model):
     label = models.CharField(max_length=255, blank=True)
     description = models.TextField(blank=True)
     created_at = models.DateTimeField(default=timezone.now)
+    public_member_count = models.PositiveIntegerField(null=True, editable=False)
     members = models.ManyToManyField(DocumentEmbedding, related_name="clusters")
 
     def __str__(self):
