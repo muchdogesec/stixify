@@ -95,22 +95,35 @@ def _fit_public_topics(min_cluster_size, should_cancel=None):
     if should_cancel and should_cancel():
         raise ClusteringCancelled("clustering cancelled before fit")
 
-    rows = list(public_embeddings().order_by("pk").values_list("pk", "embedding"))
-    ids = [pk for pk, _ in rows]
-    if len(rows) < min_cluster_size:
-        return None, ids, {}
+    ids, vectors = _public_topic_inputs()
+    clusterer, groups = _fit_topic_groups(ids, vectors, min_cluster_size)
+    return clusterer, ids, groups
 
-    clusterer = hdbscan.HDBSCAN(min_cluster_size=min_cluster_size, prediction_data=True)
-    labels = clusterer.fit_predict(np.asarray([vector for _, vector in rows], dtype=float))
+
+def _public_topic_inputs():
+    rows = list(public_embeddings().order_by("pk").values_list("pk", "embedding"))
+    return [pk for pk, _ in rows], np.asarray([vector for _, vector in rows], dtype=float)
+
+
+def _fit_topic_groups(ids, vectors, min_cluster_size, *, min_samples=None, selection="eom", prediction_data=True):
+    if len(ids) < min_cluster_size:
+        return None, {}
+
+    clusterer = hdbscan.HDBSCAN(
+        min_cluster_size=min_cluster_size,
+        min_samples=min_samples,
+        cluster_selection_method=selection,
+        prediction_data=prediction_data,
+    )
+    labels = clusterer.fit_predict(vectors)
     groups: dict[int, list] = {}
     for doc_id, label in zip(ids, labels):
         if label != -1:
             groups.setdefault(int(label), []).append(doc_id)
-    return clusterer, ids, groups
+    return clusterer, groups
 
 
-def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE, reviewed_pairs=None):
-    _, ids, groups = _fit_public_topics(min_cluster_size)
+def _summarize_topic_groups(ids, groups, reviewed_pairs):
     result = {
         "public_embeddings": len(ids),
         "proposed_topics": len(groups),
@@ -120,6 +133,25 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
     }
     if reviewed_pairs is not None:
         result["evaluation"] = score_reviewed_pairs(reviewed_pairs, ids, groups)
+    return result
+
+
+def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE, reviewed_pairs=None):
+    ids, vectors = _public_topic_inputs()
+    _, groups = _fit_topic_groups(ids, vectors, min_cluster_size, prediction_data=False)
+    result = _summarize_topic_groups(ids, groups, reviewed_pairs)
+    if reviewed_pairs is not None:
+        result["alternative_fits"] = []
+        for size, samples, selection in ((4, 2, "eom"), (2, 2, "eom"), (2, 2, "leaf")):
+            _, candidate_groups = _fit_topic_groups(
+                ids, vectors, size, min_samples=samples, selection=selection, prediction_data=False,
+            )
+            result["alternative_fits"].append({
+                "min_cluster_size": size,
+                "min_samples": samples,
+                "cluster_selection_method": selection,
+                **_summarize_topic_groups(ids, candidate_groups, reviewed_pairs),
+            })
     return result
 
 
