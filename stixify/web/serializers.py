@@ -1,3 +1,4 @@
+from hashlib import file_digest
 from enum import StrEnum, auto
 import logging
 import re
@@ -142,7 +143,7 @@ class FileSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = File
-        exclude = ['profile', "markdown_file", "txt2stix_data", "pdf_file", "identity", "embedding"]
+        exclude = ['profile', "markdown_file", "txt2stix_data", "pdf_file", "identity", "embedding", "original_sha256"]
         read_only_fields = ["added", "updated"]
 
     def validate(self, attrs):
@@ -152,6 +153,9 @@ class FileSerializer(serializers.ModelSerializer):
         # Extract the uploaded file
         uploaded_file = validated_data.get('file')
         mode = validated_data.get('mode')
+        uploaded_file.seek(0)
+        validated_data["original_sha256"] = file_digest(uploaded_file, "sha256").hexdigest()
+        uploaded_file.seek(0)
 
         # Handle mhtml-pdf conversion
         if mode == 'mhtml-pdf':
@@ -169,6 +173,12 @@ class FileSerializer(serializers.ModelSerializer):
                 pdf_filename = uploaded_file.name.rsplit('.', 1)[0] + '.pdf'
                 validated_data['pdf_file'] = ContentFile(pdf_bytes, name=pdf_filename)
         return super().create(validated_data)
+
+
+class ExactFileMatchSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = File
+        fields = ["id"]
 
 
 class FilePatchSerializer(FileSerializer):

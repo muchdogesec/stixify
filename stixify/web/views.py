@@ -22,7 +22,7 @@ from rest_framework import (
 from django.http import FileResponse, HttpRequest, HttpResponseNotFound
 from django.utils.text import slugify
 from dogesec_commons.objects.helpers import OBJECT_TYPES
-from django.db.models import F, Value, CharField, Func, Q
+from django.db.models import F, Value, CharField, Func, Q, Exists, OuterRef
 
 from stixify.classifier.models import Cluster, DocumentEmbedding
 from stixify.worker import tasks
@@ -58,6 +58,7 @@ from .serializers import (
     AttackNavigatorDomainSerializer,
     AttackNavigatorSerializer,
     BaseJobSerializer,
+    ExactFileMatchSerializer,
     FileSerializer,
     FilePatchSerializer,
     HealthCheckSerializer,
@@ -531,6 +532,35 @@ class FileView(
             filename="summary.md",
         )
     
+    @extend_schema(
+        summary="Get exact original-file matches",
+        description=(
+            "Returns up to 20 completed imports from other identities with the same "
+            "original bytes. Both files must be TLP:CLEAR or TLP:GREEN."
+        ),
+        responses={200: ExactFileMatchSerializer(many=True), 404: DEFAULT_404_ERROR},
+        filters=False,
+    )
+    @decorators.action(methods=["GET"], detail=True, pagination_class=None)
+    def exact_matches(self, request, file_id=None):
+        report = self.get_object()
+        public_levels = (TLP_Levels.CLEAR, TLP_Levels.GREEN)
+        if not report.original_sha256 or report.tlp_level not in public_levels:
+            return Response([])
+
+        completed_imports = Job.objects.filter(type=JobType.IMPORT_FILE, state=JobState.COMPLETED)
+        if not completed_imports.filter(file_id=report.pk).exists():
+            return Response([])
+
+        matches = (
+            File.objects.filter(original_sha256=report.original_sha256, tlp_level__in=public_levels)
+            .exclude(identity_id=report.identity_id)
+            .filter(Exists(completed_imports.filter(file_id=OuterRef("pk"))))
+            .only("id")
+            .order_by("-created", "pk")[:20]
+        )
+        return Response(ExactFileMatchSerializer(matches, many=True).data)
+
     @extend_schema(
         summary="Get similar files",
         description=textwrap.dedent(

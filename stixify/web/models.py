@@ -119,6 +119,7 @@ class File(CommonSTIXProps):
     added = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
     file = models.FileField(max_length=1024, upload_to=upload_to_func)
+    original_sha256 = models.CharField(max_length=64, null=True, editable=False)
     identity = models.ForeignKey(Identity, on_delete=models.CASCADE, default=None)
     profile = models.ForeignKey(Profile, on_delete=models.PROTECT)
     mimetype = models.CharField(max_length=512)
@@ -163,6 +164,15 @@ class File(CommonSTIXProps):
     sources = ArrayField(base_field=models.CharField(default=None, max_length=256), null=True, default=None)
     embedding = models.OneToOneField(DocumentEmbedding, on_delete=models.SET_NULL, null=True)
     
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["original_sha256"],
+                name="stixify_file_original_sha_idx",
+                condition=models.Q(original_sha256__isnull=False),
+            ),
+        ]
+
     @property
     def report_id(self):
         return 'report--'+str(self.id)
