@@ -1,0 +1,68 @@
+from uuid import UUID, uuid4
+
+import pytest
+
+from stixify.classifier.evaluation import parse_reviewed_pairs, score_reviewed_pairs
+from stixify.web.models import File, TLP_Levels
+
+
+def parse(*rows):
+    return parse_reviewed_pairs({
+        "schema_version": 1,
+        "pairs": [{"left": str(left), "right": str(right), "expected": label} for left, right, label in rows],
+    })
+
+
+def test_reviewed_pairs_reject_duplicate_or_reversed_pairs():
+    first, second = uuid4(), uuid4()
+    with pytest.raises(ValueError, match="must be unique"):
+        parse((first, second, "same_incident"), (second, first, "different_incident"))
+
+
+@pytest.mark.django_db
+def test_topic_scoring_distinguishes_incident_quality_and_visibility(more_files):
+    public, second, restricted = (UUID(report.pk) for report in more_files)
+    another, unassigned = uuid4(), uuid4()
+    File.objects.filter(pk=restricted).update(tlp_level=TLP_Levels.AMBER)
+    pairs = parse(
+        (public, second, "same_incident"),
+        (public, unassigned, "same_incident"),
+        (second, another, "different_incident"),
+        (public, another, "different_incident"),
+        (public, restricted, "restricted_input"),
+        (public, uuid4(), "restricted_input"),
+    )
+    assert score_reviewed_pairs(
+        pairs, [public, second, another, unassigned], {0: [public, second, another]},
+    ) == {
+        "reviewed_pairs": 6,
+        "same_incident_grouped": 1, "same_incident_missed": 1,
+        "different_incident_merged": 2, "different_incident_separate": 0,
+        "restricted_inputs_excluded": 1, "restricted_visibility_failures": 0,
+        "not_evaluable": 1,
+    }
+
+    result = score_reviewed_pairs(
+        pairs, [public, second, another, unassigned, restricted], {0: [public, restricted]},
+    )
+    assert result["restricted_visibility_failures"] == 1
+
+
+def test_topic_build_command_passes_reviewed_pairs_to_preview(tmp_path):
+    import io
+    import json
+    from unittest.mock import patch
+
+    from django.core.management import call_command
+
+    first, second = uuid4(), uuid4()
+    manifest = tmp_path / "reviewed.json"
+    manifest.write_text(json.dumps({
+        "schema_version": 1,
+        "pairs": [{"left": str(first), "right": str(second), "expected": "same_incident"}],
+    }))
+    output = io.StringIO()
+    with patch("stixify.classifier.tasks.preview_topic_clusters", return_value={"reviewed": True}) as preview:
+        call_command("build_clusters", preview=True, evaluation_file=manifest, stdout=output)
+    preview.assert_called_once_with(reviewed_pairs=[(first, second, "same_incident")])
+    assert json.loads(output.getvalue()) == {"reviewed": True}
