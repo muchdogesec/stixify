@@ -1,7 +1,5 @@
-import os
 
 from django.core.management.base import BaseCommand
-from django.conf import settings
 
 from stixify.classifier import tasks
 from stixify.web import models
@@ -31,12 +29,6 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         force = options["force"]
         workers = options["workers"]
-
-        if force:
-            model_path = settings.CLASSIFIER_MODEL_PATH
-            if os.path.exists(model_path):
-                os.remove(model_path)
-                self.stdout.write(f"Removed existing model: {model_path}")
 
         self.stdout.write("Running clustering once...")
         tasks.run_clustering(

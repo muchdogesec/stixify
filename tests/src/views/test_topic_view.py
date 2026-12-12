@@ -36,20 +36,22 @@ def posts_with_clusters(more_files):
     )
 
     file1.embedding = emb1
-    file1.save(update_fields=["embedding"])
+    file1.tlp_level = ob_models.TLP_Levels.CLEAR
+    file1.save(update_fields=["embedding", "tlp_level"])
     file2.embedding = emb2
-    file2.save(update_fields=["embedding"])
+    file2.tlp_level = ob_models.TLP_Levels.GREEN
+    file2.save(update_fields=["embedding", "tlp_level"])
 
     # cluster1 contains both files; cluster2 contains only file2
     cluster1 = Cluster.objects.create(
-        id=CLUSTER_1_ID,
+        id=CLUSTER_1_ID, public_member_count=2,
         label="Iran Cyber Threats",
         description="Iran-aligned cyber operations",
     )
     cluster1.members.set([emb1, emb2])
 
     cluster2 = Cluster.objects.create(
-        id=CLUSTER_2_ID,
+        id=CLUSTER_2_ID, public_member_count=1,
         label="Ransomware Campaigns",
         description="Ransomware activity overview",
     )
@@ -286,3 +288,36 @@ def test_build_clusters_action(client, celery_eager):
         assert job.type == ob_models.JobType.BUILD_CLUSTERS
         assert job.state == ob_models.JobState.PROCESSING
         mock_task.assert_called_once_with(uuid.UUID(job_id), force=False)
+
+
+@pytest.mark.django_db
+def test_topics_revoke_when_an_input_loses_public_visibility(client, posts_with_clusters):
+    first, second, data = posts_with_clusters
+    url = f"/api/v1/topics/{data['cluster1'].pk}/"
+    assert client.get(url).status_code == 200
+
+    File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.AMBER)
+    assert client.get(url).status_code == 404
+    assert client.get(f"/api/v1/topics/{data['cluster2'].pk}/").status_code == 200
+    assert client.get("/api/v1/topics/").data["total_results_count"] == 1
+
+
+@pytest.mark.django_db
+def test_legacy_topics_stay_hidden_even_if_their_current_members_are_public(client, posts_with_clusters):
+    _, _, data = posts_with_clusters
+    cluster = data["cluster1"]
+    cluster.public_member_count = None
+    cluster.save(update_fields=["public_member_count"])
+
+    assert client.get(f"/api/v1/topics/{cluster.pk}/").status_code == 404
+    assert client.get("/api/v1/topics/").data["total_results_count"] == 1
+
+
+@pytest.mark.django_db
+def test_public_clustering_input_excludes_private_and_detached_embeddings(posts_with_clusters):
+    from stixify.classifier.tasks import public_embeddings
+
+    first, second, data = posts_with_clusters
+    File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.RED)
+    DocumentEmbedding.objects.create(text="Detached embedding", embedding=VEC1)
+    assert list(public_embeddings().values_list("pk", flat=True)) == [uuid.UUID(data["emb2"].pk)]

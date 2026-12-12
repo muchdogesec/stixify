@@ -9,8 +9,20 @@ import joblib
 
 from celery import shared_task
 from django.conf import settings
+from django.db import transaction
+
+from stixify.web.models import TLP_Levels
 
 from .models import DocumentEmbedding, Cluster
+
+
+PUBLIC_LEVELS = (TLP_Levels.CLEAR, TLP_Levels.GREEN)
+
+
+def public_embeddings():
+    return DocumentEmbedding.objects.filter(
+        embedding__isnull=False, file__tlp_level__in=PUBLIC_LEVELS,
+    )
 
 
 class ClusteringCancelled(Exception):
@@ -23,9 +35,9 @@ def run_clustering(
     workers: int = 12,
     should_cancel=None,
 ):
-    """Cluster all documents with embeddings, create clusters, and label them.
+    """Cluster public report embeddings, create clusters, and label them.
 
-    Full run (no saved model): fits HDBSCAN on all embeddings, saves the model
+    Full run (no saved model): fits HDBSCAN on public embeddings, saves the model
     and label→cluster-UUID mapping to joblib, then recreates all clusters in DB.
 
     Incremental run (model already saved): loads the model, runs
@@ -33,7 +45,7 @@ def run_clustering(
     cluster was created), and adds those embeddings to the appropriate existing
     Cluster objects without touching existing labels or IDs.
     """
-    model_path = settings.CLASSIFIER_MODEL_PATH
+    model_path = settings.CLASSIFIER_MODEL_PATH + ".public-v1"
 
     full_run = force or not os.path.exists(model_path)
     print(f"Starting {'full' if full_run else 'incremental'} clustering run (force={force}) with min_cluster_size={min_cluster_size} and workers={workers}")
@@ -48,8 +60,8 @@ def run_clustering(
 
 
 def _run_full_clustering(model_path: str, min_cluster_size: int, workers: int, should_cancel=None):
-    """Fit HDBSCAN on all embeddings, persist model, recreate clusters."""
-    qs = DocumentEmbedding.objects.exclude(embedding__isnull=True)
+    """Fit HDBSCAN on public embeddings, persist model, recreate clusters."""
+    qs = public_embeddings()
     count = qs.count()
     print(f"Full clustering run: {count} documents with embeddings")
 
@@ -100,15 +112,18 @@ def _run_full_clustering(model_path: str, min_cluster_size: int, workers: int, s
     )
     print(f"Saved clusterer to {model_path}")
 
-    # Remove old clusters now that the new ones are fully set up
-    Cluster.objects.filter(pk__in=old_cluster_ids).delete()
+    # Publish only after all labels are available. Legacy clusters have no provenance.
+    with transaction.atomic():
+        for label, member_ids in label_to_members.items():
+            Cluster.objects.filter(pk=label_to_cluster_id[label]).update(public_member_count=len(member_ids))
+        Cluster.objects.filter(pk__in=old_cluster_ids).delete()
     print(f"Full clustering complete: {len(label_to_members)} clusters created")
 
 def _label_clusters(clusters: list[Cluster], workers: int, should_cancel=None):
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures: dict[Any, Cluster] = {}
         for cluster in clusters:
-            sample_texts = cluster.members.all().values_list("text", flat=True)[: settings.CLASSIFIER_LABEL_SAMPLE_SIZE]
+            sample_texts = public_embeddings().filter(clusters=cluster).order_by("pk").values_list("text", flat=True)[: settings.CLASSIFIER_LABEL_SAMPLE_SIZE]
             future = executor.submit(_label_cluster, list(sample_texts))
             futures[future] = cluster
         for future in as_completed(futures):
@@ -122,7 +137,9 @@ def _label_clusters(clusters: list[Cluster], workers: int, should_cancel=None):
                     cluster.description = result.get("description", "")
                     cluster.save(update_fields=["label", "description"])
             except Exception as e:
-                print(f"Labelling failed for cluster {cluster.pk}: {e}")
+                raise RuntimeError(f"Labelling failed for cluster {cluster.pk}") from e
+            if not cluster.label:
+                raise RuntimeError(f"No label produced for cluster {cluster.pk}")
 
 
 def new_cluster(member_ids: list) -> Cluster:
@@ -133,9 +150,9 @@ def new_cluster(member_ids: list) -> Cluster:
 
 def _run_incremental_clustering(model_path: str, workers: int, should_cancel=None):
     """Assign new embeddings to existing clusters using approximate_predict."""
-    last_cluster = Cluster.objects.order_by("-created_at").first()
+    last_cluster = Cluster.objects.filter(public_member_count__isnull=False).order_by("-created_at").first()
 
-    new_qs = DocumentEmbedding.objects.exclude(embedding__isnull=True)
+    new_qs = public_embeddings()
     if last_cluster is not None:
         new_qs = new_qs.filter(updated_at__gt=last_cluster.created_at)
 
@@ -184,7 +201,13 @@ def _run_incremental_clustering(model_path: str, workers: int, should_cancel=Non
             print(f"New cluster created for label {label} with {len(new_docs)} members")
         else:
             cluster = Cluster.objects.get(pk=cluster_id)
-            cluster.members.add(*new_docs)
+            with transaction.atomic():
+                existing = set(cluster.members.filter(pk__in=[doc.pk for doc in new_docs]).values_list("pk", flat=True))
+                added = [doc for doc in new_docs if doc.pk not in existing]
+                cluster.members.add(*added)
+                if cluster.public_member_count is not None:
+                    cluster.public_member_count += len(added)
+                    cluster.save(update_fields=["public_member_count"])
             print(f"Added {len(new_docs)} new members to cluster {cluster_id}")
 
     if new_clusters:
