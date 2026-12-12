@@ -14,6 +14,7 @@ from django.db import transaction
 
 from stixify.web.models import TLP_Levels
 
+from .evaluation import score_reviewed_pairs
 from .models import DocumentEmbedding, Cluster
 
 
@@ -108,15 +109,18 @@ def _fit_public_topics(min_cluster_size, should_cancel=None):
     return clusterer, ids, groups
 
 
-def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE):
+def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE, reviewed_pairs=None):
     _, ids, groups = _fit_public_topics(min_cluster_size)
-    return {
+    result = {
         "public_embeddings": len(ids),
         "proposed_topics": len(groups),
         "unassigned_reports": len(ids) - sum(map(len, groups.values())),
         "provider_calls_required": len(groups),
         "provider_call_limit": settings.CLASSIFIER_MAX_LABEL_CALLS,
     }
+    if reviewed_pairs is not None:
+        result["evaluation"] = score_reviewed_pairs(reviewed_pairs, ids, groups)
+    return result
 
 
 def _run_full_clustering(model_path: str, min_cluster_size: int, workers: int, should_cancel=None):

@@ -1,6 +1,9 @@
-from django.core.management.base import BaseCommand
+from pathlib import Path
+
+from django.core.management.base import BaseCommand, CommandError
 
 from stixify.classifier import tasks
+from stixify.classifier.evaluation import parse_reviewed_pairs
 import json
 
 import logging
@@ -17,6 +20,10 @@ class Command(BaseCommand):
             help="Count candidate topics and required label calls without publishing or calling a provider.",
         )
         parser.add_argument(
+            "--evaluation-file", type=Path,
+            help="Score a staff-reviewed JSON pair set during the provider-free preview.",
+        )
+        parser.add_argument(
             "--force",
             action="store_true",
             default=False,
@@ -30,8 +37,17 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        evaluation_file = options["evaluation_file"]
+        if evaluation_file and not options["preview"]:
+            raise CommandError("--evaluation-file requires --preview")
         if options["preview"]:
-            self.stdout.write(json.dumps(tasks.preview_topic_clusters()))
+            reviewed_pairs = None
+            if evaluation_file:
+                try:
+                    reviewed_pairs = parse_reviewed_pairs(json.loads(evaluation_file.read_text()))
+                except (OSError, ValueError) as exc:
+                    raise CommandError(f"Cannot load reviewed pairs: {exc}") from exc
+            self.stdout.write(json.dumps(tasks.preview_topic_clusters(reviewed_pairs=reviewed_pairs)))
             return
 
         force = options["force"]
