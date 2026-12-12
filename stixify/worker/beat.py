@@ -2,12 +2,17 @@ from datetime import timedelta
 import os
 
 from celery import Celery
+from celery.schedules import crontab
 
 
 app = Celery("stixify-beat")
 app.config_from_object("os:environ", namespace="CELERY")
 
 app.conf.beat_schedule = {
+    "reconcile_provisional_cves": {
+        "task": "stixify.worker.tasks.reconcile_provisional_cves",
+        "schedule": crontab(hour=3, minute=30),
+    },
     "auto_refresh_statistics_data": {
         "task": "stixify.worker.tasks.auto_refresh_statistics_data",
         "schedule": timedelta(minutes=10),

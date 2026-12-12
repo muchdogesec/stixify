@@ -319,7 +319,17 @@ def process_post_impl(job_id, file_id=None, *args):
         with transaction.atomic():
             # Serialize publications of the same file without holding the global
             # Arango upload slot during PostgreSQL metadata or artifact writes.
-            File.objects.select_for_update().only("id").get(pk=file.id)
+            previous = File.objects.select_for_update().only("txt2stix_data").get(pk=file.id)
+            if job.type == models.JobType.REPROCESS_FILES and (previous.txt2stix_data or {}).get("pending_cve_ids"):
+                from dogesec_commons.stixifier.cve_reconciliation import extracted_cves
+
+                # Older graph versions can still contain the provisional
+                # objects. Keep their CVEs eligible for the daily cleanup.
+                data = processor.txt2stix_data
+                active_cves = extracted_cves({"extractions": data.extractions})
+                previous_pending = set(previous.txt2stix_data["pending_cve_ids"])
+                pending = set(data.pending_cve_ids or ()) | (previous_pending & active_cves.keys())
+                data.pending_cve_ids = sorted(pending) or None
             if detached_reprocess:
                 with _time_stage(job.id, file.id, "persist_file"):
                     persist_metadata()
