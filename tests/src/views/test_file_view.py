@@ -834,3 +834,32 @@ def test_reprocess_files_validates_skip_extraction_for_entire_batch(
     assert str(more_files[1].id) in str(
         json.loads(response.content)["details"]["file_ids"]
     )
+
+
+@pytest.mark.django_db
+def test_similar_files_filters_candidate_owner_before_ranking(client, more_files):
+    viewed, same_team, other_team, *_ = more_files
+    other_team.identity = models.Identity.objects.create(
+        id="identity--11111111-1111-4111-8111-111111111111",
+        stix={"name": "Other team"},
+    )
+    for file in (viewed, same_team, other_team):
+        file.tlp_level = models.TLP_Levels.RED
+        file.embedding = DocumentEmbedding.objects.create(
+            id=file.id,
+            text="matching report",
+            embedding=[1.0] + [0.0] * 511,
+        )
+        file.save(update_fields=["identity", "tlp_level", "embedding"])
+
+    url = f"/api/v1/files/{viewed.id}/similar_files/"
+    public_response = client.get(url)
+    assert public_response.status_code == 200
+    assert public_response.data == []
+    team_response = client.get(url, query_params={"visible_to": viewed.identity_id})
+    assert team_response.status_code == 200
+    assert [item["id"] for item in team_response.data] == [str(same_team.id)]
+
+    other_team.tlp_level = models.TLP_Levels.GREEN
+    other_team.save(update_fields=["tlp_level"])
+    assert [item["id"] for item in client.get(url).data] == [str(other_team.id)]
