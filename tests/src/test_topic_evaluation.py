@@ -240,3 +240,21 @@ def test_reviewed_shortlist_ranks_omit_restricted_and_unassigned_pairs():
             {"pair_index": 2, "position": 1},
         ],
     }
+
+
+def test_edition_guard_only_abstains_for_conflicting_years_of_the_same_series():
+    from stixify.classifier.candidates import exclude_conflicting_editions
+
+    groups = {10: [1, 2], 20: [3, 4], 30: [5, 6], 40: [7, 8], 50: [9, 10]}
+    titles = {
+        1: "Regional Digital Threat Assessment 2025.pdf",
+        2: "Regional Digital Threat Assessment: 2026",
+        3: "Local Security Review 2026",
+        4: "Local Security Review 2026.md",
+        5: "Incident Response Update December 2025",
+        6: "Incident Response Update January 2026",
+        7: "Different Sector Assessment 2025",
+        8: "Other Sector Assessment 2026",
+        9: "Long Run Threat Outlook 2026",
+    }
+    assert list(exclude_conflicting_editions(groups, titles)) == [20, 30, 40, 50]
