@@ -1,6 +1,7 @@
 """Rank incident candidates using public source corroboration before labelling."""
 
 import json
+import re
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -63,6 +64,29 @@ def candidate_scores(groups, ids, vectors, evidence):
         scores[label] = (len(independent), coherence)
 
     return scores
+
+
+_YEAR_SUFFIX = re.compile(r"^(.+?)[\s:–—_-]+(20\d{2})\s*$", re.IGNORECASE)
+
+
+def exclude_conflicting_editions(groups, titles):
+    """Abstain when a group contains different years of the same titled series."""
+    accepted = {}
+    for label, members in groups.items():
+        years_by_series = {}
+        for member in members:
+            title = (titles.get(member) or "").strip().casefold()
+            title = title.removesuffix(".pdf").removesuffix(".md")
+            match = _YEAR_SUFFIX.fullmatch(title)
+            if not match:
+                continue
+            stem, year = match.groups()
+            words = re.findall(r"[^\W_]+", stem)
+            if len(words) >= 3:
+                years_by_series.setdefault(tuple(words), set()).add(year)
+        if all(len(years) == 1 for years in years_by_series.values()):
+            accepted[label] = members
+    return accepted
 
 
 def select_candidates(groups, scores, limit, *, prioritize_support=False):
