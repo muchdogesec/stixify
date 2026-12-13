@@ -235,4 +235,8 @@ def test_reviewed_shortlist_ranks_omit_restricted_and_unassigned_pairs():
     assert reviewed_shortlist_ranks(pairs, ranked) == {
         "same_incident": [2],
         "different_incident": [1],
+        "pair_call_positions": [
+            {"pair_index": 1, "position": 2},
+            {"pair_index": 2, "position": 1},
+        ],
     }

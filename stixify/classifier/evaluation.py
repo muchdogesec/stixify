@@ -90,13 +90,18 @@ def reviewed_shortlist_ranks(pairs, ranked_groups):
         for report_id in members
     }
     ranks = {"same_incident": [], "different_incident": []}
-    for left, right, expected in pairs:
+    pair_call_positions = []
+    for pair_index, (left, right, expected) in enumerate(pairs, start=1):
         if expected not in ranks:
             continue
         left_rank = position.get(left)
         if left_rank is not None and left_rank == position.get(right):
             ranks[expected].append(left_rank)
-    return {expected: sorted(positions) for expected, positions in ranks.items()}
+            pair_call_positions.append({"pair_index": pair_index, "position": left_rank})
+    return {
+        **{expected: sorted(positions) for expected, positions in ranks.items()},
+        "pair_call_positions": pair_call_positions,
+    }
 
 
 def public_input_eligibility(input_ids):
