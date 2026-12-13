@@ -77,3 +77,36 @@ def score_reviewed_pairs(pairs, public_embeddings, groups):
             )
         },
     }
+
+
+MAX_REVIEW_PAIRS = 50
+MAX_REVIEW_SUMMARY_CHARS = 1200
+
+
+def public_review_evidence(pairs):
+    """Export bounded, label-blind evidence for the public pairs a reviewer supplied."""
+    if len(pairs) > MAX_REVIEW_PAIRS:
+        raise ValueError(f"Review at most {MAX_REVIEW_PAIRS} pairs at a time")
+
+    candidates = {pk for left, right, label in pairs
+                  if label != "restricted_input" for pk in (left, right)}
+    rows = File.objects.filter(pk__in=candidates, tlp_level__in=(
+        TLP_Levels.CLEAR, TLP_Levels.GREEN,
+    )).values_list("pk", "name", "summary")
+    public = {
+        pk: {
+            "id": str(pk),
+            "title": title,
+            "summary_excerpt": (summary or "")[:MAX_REVIEW_SUMMARY_CHARS],
+            "summary_truncated": len(summary or "") > MAX_REVIEW_SUMMARY_CHARS,
+        }
+        for pk, title, summary in rows
+    }
+    return {
+        "schema_version": 1,
+        "pairs": [
+            {"pair_index": index, "left": public[left], "right": public[right]}
+            for index, (left, right, label) in enumerate(pairs, start=1)
+            if label != "restricted_input" and left in public and right in public
+        ],
+    }

@@ -139,3 +139,75 @@ def test_source_hosts_normalize_flat_legacy_json_without_counting_invalid_entrie
         "https://first.example@misleading.example/",
         None,
     ]) == {"first.example", "second.example"}
+
+
+@pytest.mark.django_db
+def test_review_evidence_omits_restricted_pairs_and_expected_labels(more_files):
+    from stixify.classifier.evaluation import MAX_REVIEW_SUMMARY_CHARS, public_review_evidence
+
+    first, second, restricted = (UUID(report.pk) for report in more_files)
+    File.objects.filter(pk=first).update(
+        tlp_level=TLP_Levels.CLEAR, name="First fixture",
+        summary="x" * (MAX_REVIEW_SUMMARY_CHARS + 1),
+    )
+    File.objects.filter(pk=second).update(tlp_level=TLP_Levels.GREEN, name="Second fixture", summary=None)
+    File.objects.filter(pk=restricted).update(
+        tlp_level=TLP_Levels.AMBER, name="Restricted fixture", summary="Private text",
+    )
+    reviewed = parse(
+        (first, second, "same_incident"),
+        (first, restricted, "different_incident"),
+        (second, restricted, "restricted_input"),
+    )
+    result = public_review_evidence(reviewed)
+    assert result == {"schema_version": 1, "pairs": [{
+        "pair_index": 1,
+        "left": {
+            "id": str(first), "title": "First fixture",
+            "summary_excerpt": "x" * MAX_REVIEW_SUMMARY_CHARS, "summary_truncated": True,
+        },
+        "right": {
+            "id": str(second), "title": "Second fixture",
+            "summary_excerpt": "", "summary_truncated": False,
+        },
+    }]}
+    File.objects.filter(pk=second).update(tlp_level=TLP_Levels.RED)
+    assert public_review_evidence(reviewed)["pairs"] == []
+
+
+def test_review_evidence_command_does_not_run_clustering(tmp_path):
+    import io
+    import json
+    from unittest.mock import patch
+
+    from django.core.management import call_command
+    from django.core.management.base import CommandError
+
+    manifest = tmp_path / "pairs.json"
+    manifest.write_text(json.dumps({
+        "schema_version": 1,
+        "pairs": [{"left": str(uuid4()), "right": str(uuid4()), "expected": "same_incident"}],
+    }))
+    with pytest.raises(CommandError, match="requires --preview and --evaluation-file"):
+        call_command("build_clusters", preview=True, review_evidence=True)
+    with pytest.raises(CommandError, match="requires --preview"):
+        call_command("build_clusters", review_evidence=True, evaluation_file=manifest)
+
+    output = io.StringIO()
+    with (
+        patch("stixify.classifier.tasks.preview_topic_clusters") as preview,
+        patch("stixify.classifier.management.commands.build_clusters.public_review_evidence",
+              return_value={"schema_version": 1, "pairs": []}) as evidence,
+    ):
+        call_command("build_clusters", preview=True, review_evidence=True,
+                     evaluation_file=manifest, stdout=output)
+    preview.assert_not_called()
+    evidence.assert_called_once()
+    assert json.loads(output.getvalue()) == {"schema_version": 1, "pairs": []}
+
+
+def test_review_evidence_bounds_number_of_pairs_before_querying():
+    from stixify.classifier.evaluation import MAX_REVIEW_PAIRS, public_review_evidence
+
+    with pytest.raises(ValueError, match="Review at most"):
+        public_review_evidence([(uuid4(), uuid4(), "same_incident")] * (MAX_REVIEW_PAIRS + 1))

@@ -3,7 +3,7 @@ from pathlib import Path
 from django.core.management.base import BaseCommand, CommandError
 
 from stixify.classifier import tasks
-from stixify.classifier.evaluation import parse_reviewed_pairs
+from stixify.classifier.evaluation import parse_reviewed_pairs, public_review_evidence
 import json
 
 import logging
@@ -24,6 +24,10 @@ class Command(BaseCommand):
             help="Score a staff-reviewed JSON pair set during the provider-free preview.",
         )
         parser.add_argument(
+            "--review-evidence", action="store_true",
+            help="Export public pair evidence with the expected outcomes hidden.",
+        )
+        parser.add_argument(
             "--force",
             action="store_true",
             default=False,
@@ -40,6 +44,8 @@ class Command(BaseCommand):
         evaluation_file = options["evaluation_file"]
         if evaluation_file and not options["preview"]:
             raise CommandError("--evaluation-file requires --preview")
+        if options["review_evidence"] and not evaluation_file:
+            raise CommandError("--review-evidence requires --preview and --evaluation-file")
         if options["preview"]:
             reviewed_pairs = None
             if evaluation_file:
@@ -47,7 +53,14 @@ class Command(BaseCommand):
                     reviewed_pairs = parse_reviewed_pairs(json.loads(evaluation_file.read_text()))
                 except (OSError, ValueError) as exc:
                     raise CommandError(f"Cannot load reviewed pairs: {exc}") from exc
-            self.stdout.write(json.dumps(tasks.preview_topic_clusters(reviewed_pairs=reviewed_pairs)))
+            if options["review_evidence"]:
+                try:
+                    result = public_review_evidence(reviewed_pairs)
+                except ValueError as exc:
+                    raise CommandError(str(exc)) from exc
+            else:
+                result = tasks.preview_topic_clusters(reviewed_pairs=reviewed_pairs)
+            self.stdout.write(json.dumps(result))
             return
 
         force = options["force"]
