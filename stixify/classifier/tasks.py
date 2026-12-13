@@ -1,7 +1,7 @@
 import os
 from tempfile import NamedTemporaryFile
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, List
+from typing import List
 
 import numpy as np
 from .utils import _openai_client
@@ -184,33 +184,35 @@ def _run_full_clustering(model_path: str, min_cluster_size: int, workers: int, s
         return
     _check_label_budget(len(label_to_members))
 
-    # Snapshot old clusters for deferred deletion
-    old_cluster_ids = list(Cluster.objects.values_list("pk", flat=True))
+    labels = _label_samples({
+        label: list(public_embeddings().filter(pk__in=member_ids).order_by("pk")
+                    .values_list("text", flat=True)[: settings.CLASSIFIER_LABEL_SAMPLE_SIZE])
+        for label, member_ids in label_to_members.items()
+    }, workers, should_cancel)
 
-    # Create new Cluster objects; collect samples for concurrent labelling
-    label_to_cluster_id: dict[int, str] = {}
-    clusters = []
-    for label, member_ids in label_to_members.items():
-        cluster = new_cluster(member_ids)
-        label_to_cluster_id[label] = str(cluster.pk)
-        clusters.append(cluster)
-
-    _label_clusters(clusters, workers, should_cancel)
-
-    # Persist the fitted model and label→UUID map
-    _save_topic_model(model_path, {
-        "clusterer": clusterer,
-        "label_to_cluster_id": label_to_cluster_id,
-        "training_document_ids": ids,
-    })
-    print(f"Saved clusterer to {model_path}")
-
-    # Publish only after all labels are available. Legacy clusters have no provenance.
+    # Build the replacement only after all labels are ready. A report may have
+    # become restricted while the provider was processing public samples.
     with transaction.atomic():
+        if should_cancel and should_cancel():
+            raise ClusteringCancelled("clustering cancelled before publication")
+        if public_embeddings().filter(pk__in=ids).count() != len(ids):
+            raise RuntimeError("Public topic inputs changed during labeling. Run the build again.")
+        old_cluster_ids = list(Cluster.objects.values_list("pk", flat=True))
+        label_to_cluster_id = {}
         for label, member_ids in label_to_members.items():
-            Cluster.objects.filter(pk=label_to_cluster_id[label]).update(public_member_count=len(member_ids))
+            cluster = new_cluster(member_ids)
+            cluster.label, cluster.description = labels[label]
+            cluster.public_member_count = len(member_ids)
+            cluster.save(update_fields=["label", "description", "public_member_count"])
+            label_to_cluster_id[label] = str(cluster.pk)
         Cluster.objects.filter(pk__in=old_cluster_ids).delete()
+        _save_topic_model(model_path, {
+            "clusterer": clusterer,
+            "label_to_cluster_id": label_to_cluster_id,
+            "training_document_ids": ids,
+        })
     print(f"Full clustering complete: {len(label_to_members)} clusters created")
+
 
 def _check_label_budget(count):
     if count > settings.CLASSIFIER_MAX_LABEL_CALLS:
@@ -219,27 +221,37 @@ def _check_label_budget(count):
         )
 
 
-def _label_clusters(clusters: list[Cluster], workers: int, should_cancel=None):
+def _label_samples(samples_by_group, workers, should_cancel=None):
+    labels = {}
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures: dict[Any, Cluster] = {}
-        for cluster in clusters:
-            sample_texts = public_embeddings().filter(clusters=cluster).order_by("pk").values_list("text", flat=True)[: settings.CLASSIFIER_LABEL_SAMPLE_SIZE]
-            future = executor.submit(_label_cluster, list(sample_texts))
-            futures[future] = cluster
+        futures = {
+            executor.submit(_label_cluster, texts): group
+            for group, texts in samples_by_group.items()
+        }
         for future in as_completed(futures):
             if should_cancel and should_cancel():
                 executor.shutdown(wait=False, cancel_futures=True)
-            cluster = futures[future]
+                raise ClusteringCancelled("clustering cancelled during labeling")
+            group = futures[future]
             try:
                 result = future.result()
-                if result:
-                    cluster.label = result.get("label", "")
-                    cluster.description = result.get("description", "")
-                    cluster.save(update_fields=["label", "description"])
-            except Exception as e:
-                raise RuntimeError(f"Labelling failed for cluster {cluster.pk}") from e
-            if not cluster.label:
-                raise RuntimeError(f"No label produced for cluster {cluster.pk}")
+            except Exception as error:
+                raise RuntimeError(f"Labelling failed for group {group}") from error
+            if not result or not result.get("label"):
+                raise RuntimeError(f"No label produced for group {group}")
+            labels[group] = result["label"], result.get("description", "")
+    return labels
+
+
+def _label_clusters(clusters: list[Cluster], workers: int, should_cancel=None):
+    labels = _label_samples({
+        cluster.pk: list(public_embeddings().filter(clusters=cluster).order_by("pk")
+                         .values_list("text", flat=True)[: settings.CLASSIFIER_LABEL_SAMPLE_SIZE])
+        for cluster in clusters
+    }, workers, should_cancel)
+    for cluster in clusters:
+        cluster.label, cluster.description = labels[cluster.pk]
+        cluster.save(update_fields=["label", "description"])
 
 
 def new_cluster(member_ids: list) -> Cluster:

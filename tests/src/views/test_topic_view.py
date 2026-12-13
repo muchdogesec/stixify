@@ -375,3 +375,90 @@ def test_topic_build_keeps_previous_topics_when_label_budget_is_exceeded(setting
             _run_full_clustering(tmp_path / "model", min_cluster_size=2, workers=1)
         provider.assert_not_called()
     assert Cluster.objects.count() == before
+
+
+@pytest.mark.django_db
+def test_full_topic_rebuild_leaves_no_candidates_after_label_failure(tmp_path, posts_with_clusters):
+    from stixify.classifier.tasks import _run_full_clustering
+
+    _, _, data = posts_with_clusters
+    ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
+    previous = set(Cluster.objects.values_list("pk", flat=True))
+    model_path = tmp_path / "model"
+    with (
+        patch("stixify.classifier.tasks._fit_public_topics", return_value=(object(), ids, {0: ids})),
+        patch("stixify.classifier.tasks._label_cluster", side_effect=ValueError("provider failure")),
+        pytest.raises(RuntimeError, match="Labelling failed"),
+    ):
+        _run_full_clustering(model_path, min_cluster_size=2, workers=1)
+
+    assert set(Cluster.objects.values_list("pk", flat=True)) == previous
+    assert not model_path.exists()
+
+
+@pytest.mark.django_db
+def test_full_topic_rebuild_checks_visibility_again_after_labeling(tmp_path, posts_with_clusters):
+    from stixify.classifier.tasks import _run_full_clustering
+
+    first, _, data = posts_with_clusters
+    ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
+    previous = set(Cluster.objects.values_list("pk", flat=True))
+    model_path = tmp_path / "model"
+
+    def label_then_withdraw(*args):
+        File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.AMBER)
+        return {0: ("Pending label", "Synthetic incident")}
+
+    with (
+        patch("stixify.classifier.tasks._fit_public_topics", return_value=(object(), ids, {0: ids})),
+        patch("stixify.classifier.tasks._label_samples", side_effect=label_then_withdraw),
+        pytest.raises(RuntimeError, match="Public topic inputs changed"),
+    ):
+        _run_full_clustering(model_path, min_cluster_size=2, workers=1)
+
+    assert set(Cluster.objects.values_list("pk", flat=True)) == previous
+    assert not model_path.exists()
+
+
+@pytest.mark.django_db
+def test_full_topic_rebuild_rolls_back_if_replacing_the_model_fails(tmp_path, posts_with_clusters):
+    from stixify.classifier.tasks import _run_full_clustering
+
+    _, _, data = posts_with_clusters
+    ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
+    previous = set(Cluster.objects.values_list("pk", flat=True))
+    model_path = tmp_path / "model"
+    model_path.write_bytes(b"previous model")
+
+    with (
+        patch("stixify.classifier.tasks._fit_public_topics", return_value=(object(), ids, {0: ids})),
+        patch("stixify.classifier.tasks._label_cluster", return_value={"label": "Replacement"}),
+        patch("stixify.classifier.tasks._save_topic_model", side_effect=OSError("model storage failed")),
+        pytest.raises(OSError, match="model storage failed"),
+    ):
+        _run_full_clustering(model_path, min_cluster_size=2, workers=1)
+
+    assert set(Cluster.objects.values_list("pk", flat=True)) == previous
+    assert model_path.read_bytes() == b"previous model"
+
+
+@pytest.mark.django_db
+def test_full_topic_rebuild_replaces_topics_with_labelled_members(tmp_path, posts_with_clusters):
+    import joblib
+
+    from stixify.classifier.tasks import _run_full_clustering
+
+    _, _, data = posts_with_clusters
+    ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
+    model_path = tmp_path / "model"
+
+    with (
+        patch("stixify.classifier.tasks._fit_public_topics", return_value=(object(), ids, {0: ids})),
+        patch("stixify.classifier.tasks._label_cluster", return_value={"label": "Verified incident"}),
+    ):
+        _run_full_clustering(model_path, min_cluster_size=2, workers=1)
+
+    published = Cluster.objects.get()
+    assert (published.label, published.public_member_count) == ("Verified incident", 2)
+    assert set(published.members.values_list("pk", flat=True)) == set(ids)
+    assert joblib.load(model_path)["label_to_cluster_id"] == {0: str(published.pk)}

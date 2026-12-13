@@ -3,7 +3,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from stixify.classifier.evaluation import parse_reviewed_pairs, score_reviewed_pairs
-from stixify.web.models import File, TLP_Levels
+from stixify.web.models import File, Job, JobState, JobType, TLP_Levels
 
 
 def parse(*rows):
@@ -159,6 +159,13 @@ def test_review_evidence_omits_restricted_pairs_and_expected_labels(more_files):
         (first, restricted, "different_incident"),
         (second, restricted, "restricted_input"),
     )
+    Job.objects.create(file_id=first, state=JobState.COMPLETED)
+    Job.objects.create(file_id=restricted, state=JobState.COMPLETED)
+    second_import = Job.objects.create(file_id=second, state=JobState.PENDING)
+    Job.objects.create(file_id=second, state=JobState.COMPLETED, type=JobType.REPROCESS_FILES)
+    assert public_review_evidence(reviewed)["pairs"] == []
+
+    Job.objects.filter(pk=second_import.pk).update(state=JobState.COMPLETED)
     result = public_review_evidence(reviewed)
     assert result == {"schema_version": 1, "pairs": [{
         "pair_index": 1,
