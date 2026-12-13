@@ -462,3 +462,22 @@ def test_full_topic_rebuild_replaces_topics_with_labelled_members(tmp_path, post
     assert (published.label, published.public_member_count) == ("Verified incident", 2)
     assert set(published.members.values_list("pk", flat=True)) == set(ids)
     assert joblib.load(model_path)["label_to_cluster_id"] == {0: str(published.pk)}
+
+
+@pytest.mark.django_db
+def test_public_input_audit_counts_restricted_and_incomplete_embeddings(posts_with_clusters):
+    from stixify.classifier.evaluation import public_input_eligibility
+
+    first, second, _ = posts_with_clusters
+    ob_models.Job.objects.filter(file=first).delete()
+    ob_models.Job.objects.create(file=first, state=ob_models.JobState.PENDING)
+    ob_models.Job.objects.filter(file=second).delete()
+    ob_models.Job.objects.create(file=second, state=ob_models.JobState.COMPLETED)
+    File.objects.filter(pk=second.pk).update(tlp_level=ob_models.TLP_Levels.AMBER)
+
+    assert public_input_eligibility([first.embedding_id]) == {
+        "nonpublic_embeddings": 1,
+        "nonpublic_in_snapshot": 0,
+        "snapshot_without_completed_import": 1,
+    }
+    assert public_input_eligibility([second.embedding_id])["nonpublic_in_snapshot"] == 1

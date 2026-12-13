@@ -5,6 +5,7 @@ from uuid import UUID
 
 from django.db.models import Exists, OuterRef
 
+from stixify.classifier.models import DocumentEmbedding
 from stixify.web.models import File, Job, JobState, JobType, TLP_Levels
 
 
@@ -96,6 +97,20 @@ def reviewed_shortlist_ranks(pairs, ranked_groups):
         if left_rank is not None and left_rank == position.get(right):
             ranks[expected].append(left_rank)
     return {expected: sorted(positions) for expected, positions in ranks.items()}
+
+
+def public_input_eligibility(input_ids):
+    """Count eligibility discrepancies without exposing report identifiers or text."""
+    linked = DocumentEmbedding.objects.filter(file__isnull=False, embedding__isnull=False)
+    nonpublic = linked.exclude(file__tlp_level__in=(TLP_Levels.CLEAR, TLP_Levels.GREEN))
+    completed_import = Job.objects.filter(
+        file_id=OuterRef("file__pk"), type=JobType.IMPORT_FILE, state=JobState.COMPLETED,
+    )
+    return {
+        "nonpublic_embeddings": nonpublic.count(),
+        "nonpublic_in_snapshot": nonpublic.filter(pk__in=input_ids).count(),
+        "snapshot_without_completed_import": linked.filter(pk__in=input_ids).filter(~Exists(completed_import)).count(),
+    }
 
 
 MAX_REVIEW_PAIRS = 50
