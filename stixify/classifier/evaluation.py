@@ -104,13 +104,17 @@ def reviewed_shortlist_ranks(pairs, ranked_groups):
     }
 
 
+def completed_original_import(file_ref):
+    return Job.objects.filter(
+        file_id=OuterRef(file_ref), type=JobType.IMPORT_FILE, state=JobState.COMPLETED,
+    )
+
+
 def public_input_eligibility(input_ids):
     """Count eligibility discrepancies without exposing report identifiers or text."""
     linked = DocumentEmbedding.objects.filter(file__isnull=False, embedding__isnull=False)
     nonpublic = linked.exclude(file__tlp_level__in=(TLP_Levels.CLEAR, TLP_Levels.GREEN))
-    completed_import = Job.objects.filter(
-        file_id=OuterRef("file__pk"), type=JobType.IMPORT_FILE, state=JobState.COMPLETED,
-    )
+    completed_import = completed_original_import("file__pk")
     return {
         "nonpublic_embeddings": nonpublic.count(),
         "nonpublic_in_snapshot": nonpublic.filter(pk__in=input_ids).count(),
@@ -129,9 +133,7 @@ def public_review_evidence(pairs):
 
     candidates = {pk for left, right, label in pairs
                   if label != "restricted_input" for pk in (left, right)}
-    published_import = Job.objects.filter(
-        file_id=OuterRef("pk"), type=JobType.IMPORT_FILE, state=JobState.COMPLETED,
-    )
+    published_import = completed_original_import("pk")
     rows = File.objects.filter(
         Exists(published_import),
         pk__in=candidates,

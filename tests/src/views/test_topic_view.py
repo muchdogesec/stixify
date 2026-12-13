@@ -42,6 +42,9 @@ def posts_with_clusters(more_files):
     file2.tlp_level = ob_models.TLP_Levels.GREEN
     file2.save(update_fields=["embedding", "tlp_level"])
 
+    ob_models.Job.objects.create(file=file1, state=ob_models.JobState.COMPLETED)
+    ob_models.Job.objects.create(file=file2, state=ob_models.JobState.COMPLETED)
+
     # cluster1 contains both files; cluster2 contains only file2
     cluster1 = Cluster.objects.create(
         id=CLUSTER_1_ID, public_member_count=2,
@@ -481,3 +484,28 @@ def test_public_input_audit_counts_restricted_and_incomplete_embeddings(posts_wi
         "snapshot_without_completed_import": 1,
     }
     assert public_input_eligibility([second.embedding_id])["nonpublic_in_snapshot"] == 1
+
+
+
+@pytest.mark.django_db
+def test_incremental_topics_admit_imports_completed_after_the_last_fit(posts_with_clusters):
+    from django.utils import timezone
+
+    from stixify.classifier.tasks import _new_public_embeddings, public_embeddings
+
+    first, second, data = posts_with_clusters
+    since = data["cluster1"].created_at
+    original = ob_models.Job.objects.get(file=first)
+    original.state = ob_models.JobState.PENDING
+    original.save(update_fields=["state"])
+    ob_models.Job.objects.create(
+        file=first, type=ob_models.JobType.REPROCESS_FILES,
+        state=ob_models.JobState.COMPLETED, completion_time=timezone.now(),
+    )
+    assert list(public_embeddings().values_list("pk", flat=True)) == [uuid.UUID(str(second.embedding_id))]
+    assert not _new_public_embeddings(since).exists()
+
+    original.state = ob_models.JobState.COMPLETED
+    original.completion_time = timezone.now()
+    original.save(update_fields=["state", "completion_time"])
+    assert list(_new_public_embeddings(since).values_list("pk", flat=True)) == [uuid.UUID(str(first.embedding_id))]
