@@ -14,7 +14,7 @@ from django.db import transaction
 
 from stixify.web.models import TLP_Levels
 
-from .candidates import select_candidates
+from .candidates import candidate_scores, select_candidates
 from .evaluation import score_reviewed_pairs
 from .models import DocumentEmbedding, Cluster
 
@@ -151,15 +151,19 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
             _, candidate_groups = _fit_topic_groups(
                 ids, vectors, size, min_samples=samples, selection=selection, prediction_data=False,
             )
-            selected = select_candidates(
-                candidate_groups, ids, vectors, evidence, settings.CLASSIFIER_MAX_LABEL_CALLS,
-            )
+            scores = candidate_scores(candidate_groups, ids, vectors, evidence)
+            limit = settings.CLASSIFIER_MAX_LABEL_CALLS
+            eligible = {label: candidate_groups[label] for label in scores}
+            selected = select_candidates(candidate_groups, scores, limit)
+            support_first = select_candidates(candidate_groups, scores, limit, prioritize_support=True)
             result["alternative_fits"].append({
                 "min_cluster_size": size,
                 "min_samples": samples,
                 "cluster_selection_method": selection,
                 **_summarize_topic_groups(ids, candidate_groups, reviewed_pairs),
+                "eligible_before_label_cap": _summarize_topic_groups(ids, eligible, reviewed_pairs),
                 "within_label_budget": _summarize_topic_groups(ids, selected, reviewed_pairs),
+                "support_first_within_label_budget": _summarize_topic_groups(ids, support_first, reviewed_pairs),
             })
     return result
 
