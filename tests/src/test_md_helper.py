@@ -1,3 +1,5 @@
+import pytest
+
 from stixify.web.md_helper import MarkdownImageReplacer
 
 
@@ -38,7 +40,9 @@ def test_replaces_images():
     )
 
 
-def test_archive_rewrite_preserves_original_pdf_boundaries_and_media_links():
+@pytest.mark.parametrize("defang", [False, True])
+def test_archive_rewrite_preserves_original_pdf_boundaries_and_media_links(defang):
+    from file2txt.fanger import Fanger
     from file2txt.parsers.core import BaseParser
 
     source = BaseParser.join_pages([
@@ -46,6 +50,9 @@ def test_archive_rewrite_preserves_original_pdf_boundaries_and_media_links():
         "",
         "Third page evidence",
     ])
+    if defang:
+        source = Fanger(source).defang()
+        assert "[comment]:<> (===START_PAGE 1===)" in source
     result = MarkdownImageReplacer.get_markdown(
         "https://example.test/archive/", source, {"image.jpg": "/preview/screenshot.jpg"},
     )
