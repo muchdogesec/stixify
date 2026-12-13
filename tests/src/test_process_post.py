@@ -1027,3 +1027,32 @@ def test_pdf_provider_timeout_records_safe_terminal_failure(stixify_job, setting
     assert stixify_job.extra["failure"] == {"code": "pdf_provider_timeout", "stage": "file2txt"}
     assert "provider did not respond" in stixify_job.error
     assert "internal request URL" not in stixify_job.error
+
+
+@pytest.mark.django_db
+def test_import_reports_durable_stages_without_overwriting_terminal_state(stixify_job):
+    from stixify.worker.process_post import _process_file, _set_import_stage
+
+    job = stixify_job
+    job.state = models.JobState.PROCESSING
+    job.extra = {"worker_started_at": "2026-12-13T00:00:00Z"}
+    job.save(update_fields=["state", "extra"])
+    processor = MagicMock()
+    processor.profile = job.file.profile
+
+    def assert_stage(expected):
+        observed = models.Job.objects.get(pk=job.pk)
+        assert observed.extra["report_stage"] == expected
+        assert observed.extra["worker_started_at"] == "2026-12-13T00:00:00Z"
+
+    processor.file2txt.side_effect = lambda: assert_stage("converting")
+    processor.txt2stix.side_effect = lambda: assert_stage("extracting")
+    processor.write_bundle.side_effect = lambda bundle: assert_stage("publishing")
+    _process_file(processor, job, job.file)
+    assert_stage("publishing")
+
+    models.Job.objects.filter(pk=job.pk).update(state=models.JobState.CANCELED)
+    _set_import_stage(job, "extracting")
+    job.refresh_from_db()
+    assert job.state == models.JobState.CANCELED
+    assert job.extra["report_stage"] == "publishing"
