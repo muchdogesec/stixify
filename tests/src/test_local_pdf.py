@@ -332,6 +332,7 @@ def test_pdf_dispatch_requires_profile_opt_in(
     file = SimpleNamespace(id=uuid4(), mode=mode, identity_id="test-identity", labels=["pdf-pilot"])
     local = Mock(return_value="kreuzberg-4.10.4")
     monkeypatch.setattr(local_pdf, "convert_opted_in_pdf", local)
+    monkeypatch.setattr(process_post, "_set_import_stage", Mock())
 
     process_post._process_file(processor, job, file)
 
