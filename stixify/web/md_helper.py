@@ -8,9 +8,10 @@ from mistune.util import unescape
 
 
 # file2txt emits reference-like markers and places the next start marker
-# immediately after the divider. Keep them out of the Markdown parser.
+# immediately after the divider. Fanger can remove the space after the colon.
+# Preserve both forms through the Markdown parser and return canonical markers.
 PAGE_MARKER = re.compile(
-    r"(?:(?<=\n)|(?<=-{16})|\A)\[comment\]: <> \(===(START|END)_PAGE ([1-9]\d*)===\)(?=\r?$)",
+    r"(?:(?<=\n)|(?<=-{16})|\A)\[comment\]: ?<> \(===(START|END)_PAGE ([1-9]\d*)===\)(?=\r?$)",
     re.MULTILINE,
 )
 
@@ -49,7 +50,8 @@ class MarkdownImageReplacer(MarkdownRenderer):
 
         def protect(marker):
             token = f"<!--{prefix}{len(replacements)}-->"
-            replacements[token] = marker.group()
+            kind, page_number = marker.groups()
+            replacements[token] = f"[comment]: <> (==={kind}_PAGE {page_number}===)"
             return f"\n\n{token}\n\n"
 
         protected = PAGE_MARKER.sub(protect, md_text)
