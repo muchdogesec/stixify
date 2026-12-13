@@ -68,6 +68,7 @@ def test_topic_build_command_passes_reviewed_pairs_to_preview(tmp_path):
     assert json.loads(output.getvalue()) == {"reviewed": True}
 
 
+@pytest.mark.django_db
 def test_reviewed_preview_compares_bounded_fits_on_the_same_public_snapshot():
     from unittest.mock import patch
 
@@ -94,3 +95,27 @@ def test_reviewed_preview_compares_bounded_fits_on_the_same_public_snapshot():
     assert [fit["evaluation"]["same_incident_grouped"] for fit in result["alternative_fits"]] == [1, 1, 1]
     assert [fit["evaluation"]["different_incident_merged"] for fit in result["alternative_fits"]] == [1, 0, 0]
     assert [fit["provider_calls_required"] for fit in result["alternative_fits"]] == [1, 2, 2]
+
+
+def test_budget_selection_rejects_duplicate_sources_and_prefers_coherent_candidates():
+    import numpy as np
+
+    from stixify.classifier.candidates import select_candidates
+
+    ids = list(range(8))
+    groups = {0: [0, 1], 1: [2, 3], 2: [4, 5], 3: [6, 7]}
+    vectors = np.asarray([[1, 0], [1, 0], [1, 0], [1, 0], [1, 0], [0, 1], [1, 0], [1, 0]])
+    evidence = {
+        0: ("same", ["https://www.first.example/a"]),
+        1: ("same", ["https://second.example/a"]),
+        2: ("unique-2", ["https://www.first.example/b"]),
+        3: ("unique-3", ["https://first.example/c"]),
+        4: ("unique-4", ["https://first.example/d"]),
+        5: ("unique-5", ["https://second.example/d"]),
+        6: ("unique-6", ["https://first.example/e"]),
+        7: ("unique-7", ["https://second.example/e"]),
+    }
+
+    assert select_candidates(groups, ids, vectors, evidence, 2) == {3: [6, 7], 2: [4, 5]}
+    assert select_candidates(groups, ids, vectors, evidence, 1) == {3: [6, 7]}
+    assert select_candidates(groups, ids, vectors, evidence, 0) == {}

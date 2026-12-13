@@ -14,6 +14,7 @@ from django.db import transaction
 
 from stixify.web.models import TLP_Levels
 
+from .candidates import select_candidates
 from .evaluation import score_reviewed_pairs
 from .models import DocumentEmbedding, Cluster
 
@@ -141,16 +142,24 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
     _, groups = _fit_topic_groups(ids, vectors, min_cluster_size, prediction_data=False)
     result = _summarize_topic_groups(ids, groups, reviewed_pairs)
     if reviewed_pairs is not None:
+        evidence = {
+            pk: (digest, sources) for pk, digest, sources in
+            public_embeddings().filter(pk__in=ids).values_list("pk", "file__original_sha256", "file__sources")
+        }
         result["alternative_fits"] = []
         for size, samples, selection in ((4, 2, "eom"), (2, 2, "eom"), (2, 2, "leaf")):
             _, candidate_groups = _fit_topic_groups(
                 ids, vectors, size, min_samples=samples, selection=selection, prediction_data=False,
+            )
+            selected = select_candidates(
+                candidate_groups, ids, vectors, evidence, settings.CLASSIFIER_MAX_LABEL_CALLS,
             )
             result["alternative_fits"].append({
                 "min_cluster_size": size,
                 "min_samples": samples,
                 "cluster_selection_method": selection,
                 **_summarize_topic_groups(ids, candidate_groups, reviewed_pairs),
+                "within_label_budget": _summarize_topic_groups(ids, selected, reviewed_pairs),
             })
     return result
 

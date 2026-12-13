@@ -1,0 +1,48 @@
+"""Rank incident candidates using public source corroboration before labelling."""
+
+from urllib.parse import urlsplit
+
+import numpy as np
+
+
+def source_hosts(sources):
+    hosts = set()
+    for source in sources or ():
+        try:
+            url = urlsplit(source)
+            if url.scheme in ("http", "https") and url.hostname:
+                hosts.add(url.hostname.removeprefix("www."))
+        except ValueError:
+            continue
+    return hosts
+
+
+def select_candidates(groups, ids, vectors, evidence, limit):
+    """Keep coherent groups with at least two distinct, sourced originals."""
+    by_id = dict(zip(ids, vectors))
+    ranked = []
+    for label, members in groups.items():
+        hosts = set()
+        independent = []
+        seen_digests = set()
+        for member in members:
+            digest, sources = evidence.get(member, (None, None))
+            member_hosts = source_hosts(sources)
+            if not digest or digest in seen_digests or not member_hosts - hosts:
+                continue
+            hosts.update(member_hosts)
+            seen_digests.add(digest)
+            independent.append(member)
+
+        if len(independent) < 2:
+            continue
+        sample = np.asarray([by_id[member] for member in independent])
+        norms = np.linalg.norm(sample, axis=1)
+        if not np.all(np.isfinite(norms) & (norms > 0)):
+            continue
+        centroid = (sample / norms[:, None]).mean(axis=0)
+        coherence = float(np.dot(centroid, centroid))
+        ranked.append((-coherence, -len(independent), label))
+
+    ranked.sort()
+    return {label: groups[label] for _, _, label in ranked[:limit]}
