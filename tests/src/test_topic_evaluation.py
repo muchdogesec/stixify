@@ -114,7 +114,7 @@ def test_budget_selection_rejects_duplicate_sources_and_prefers_coherent_candida
         3: ("unique-3", ["https://first.example/c"]),
         4: ("unique-4", ["https://first.example/d"]),
         5: ("unique-5", ["https://second.example/d"]),
-        6: ("unique-6", ["https://first.example/e"]),
+        6: ("unique-6", ['["https://first.example/e"]']),
         7: ("unique-7", ["https://second.example/e"]),
     }
 
@@ -125,3 +125,17 @@ def test_budget_selection_rejects_duplicate_sources_and_prefers_coherent_candida
     assert select_candidates(groups, scores, 0) == {}
     scores[2] = (3, scores[2][1])
     assert select_candidates(groups, scores, 1, prioritize_support=True) == {2: [4, 5]}
+
+
+
+def test_source_hosts_normalize_flat_legacy_json_without_counting_invalid_entries():
+    from stixify.classifier.candidates import source_hosts
+
+    assert source_hosts([
+        "https://www.first.example./report",
+        '["https://first.example/other", "https://second.example/report", null, ["https://nested.example/"]]',
+        "[invalid",
+        "ftp://unsupported.example/report",
+        "https://first.example@misleading.example/",
+        None,
+    ]) == {"first.example", "second.example"}

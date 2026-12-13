@@ -1,17 +1,35 @@
 """Rank incident candidates using public source corroboration before labelling."""
 
+import json
 from urllib.parse import urlsplit
 
 import numpy as np
 
 
+def source_urls(sources):
+    for source in sources or ():
+        if not isinstance(source, str):
+            continue
+        source = source.strip()
+        if not source.startswith("["):
+            yield source
+            continue
+        # Some legacy uploads stored a serialized URL list as one array entry.
+        try:
+            entries = json.loads(source)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(entries, list):
+            yield from (entry.strip() for entry in entries if isinstance(entry, str))
+
+
 def source_hosts(sources):
     hosts = set()
-    for source in sources or ():
+    for source in source_urls(sources):
         try:
             url = urlsplit(source)
-            if url.scheme in ("http", "https") and url.hostname:
-                hosts.add(url.hostname.removeprefix("www."))
+            if url.scheme in ("http", "https") and url.hostname and url.username is None:
+                hosts.add(url.hostname.rstrip(".").removeprefix("www."))
         except ValueError:
             continue
     return hosts
