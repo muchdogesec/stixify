@@ -36,3 +36,23 @@ def test_replaces_images():
         ).strip()
         == "![](https://someserver.net/service/example.image.jpg)"
     )
+
+
+def test_archive_rewrite_preserves_original_pdf_boundaries_and_media_links():
+    from file2txt.parsers.core import BaseParser
+
+    source = BaseParser.join_pages([
+        "First page\n\n![Screenshot](image.jpg)",
+        "",
+        "Third page evidence",
+    ])
+    result = MarkdownImageReplacer.get_markdown(
+        "https://example.test/archive/", source, {"image.jpg": "/preview/screenshot.jpg"},
+    )
+    assert [line for line in result.splitlines() if "===START_PAGE" in line or "===END_PAGE" in line] == [
+        f"[comment]: <> (==={kind}_PAGE {number}===)"
+        for number in range(1, 4)
+        for kind in ("START", "END")
+    ]
+    assert "https://example.test/preview/screenshot.jpg" in result
+    assert result.index("===START_PAGE 3===") < result.index("Third page evidence") < result.index("===END_PAGE 3===")
