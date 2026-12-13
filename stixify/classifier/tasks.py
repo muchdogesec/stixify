@@ -11,11 +11,14 @@ import joblib
 from celery import shared_task
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Exists, Q
 
 from stixify.web.models import TLP_Levels
 
 from .candidates import candidate_scores, select_candidates
-from .evaluation import public_input_eligibility, reviewed_shortlist_ranks, score_reviewed_pairs
+from .evaluation import (
+    completed_original_import, public_input_eligibility, reviewed_shortlist_ranks, score_reviewed_pairs,
+)
 from .models import DocumentEmbedding, Cluster
 
 
@@ -24,6 +27,7 @@ PUBLIC_LEVELS = (TLP_Levels.CLEAR, TLP_Levels.GREEN)
 
 def public_embeddings():
     return DocumentEmbedding.objects.filter(
+        Exists(completed_original_import("file__pk")),
         embedding__isnull=False, file__tlp_level__in=PUBLIC_LEVELS,
     )
 
@@ -261,13 +265,19 @@ def new_cluster(member_ids: list) -> Cluster:
     cluster.members.add(*DocumentEmbedding.objects.filter(pk__in=member_ids))
     return cluster
 
+def _new_public_embeddings(since):
+    queryset = public_embeddings()
+    if since is None:
+        return queryset
+    newly_completed = completed_original_import("file__pk").filter(completion_time__gt=since)
+    return queryset.filter(Q(updated_at__gt=since) | Exists(newly_completed))
+
+
 def _run_incremental_clustering(model_path: str, saved: dict, workers: int, should_cancel=None):
     """Assign new embeddings to existing clusters using approximate_predict."""
     last_cluster = Cluster.objects.filter(public_member_count__isnull=False).order_by("-created_at").first()
 
-    new_qs = public_embeddings()
-    if last_cluster is not None:
-        new_qs = new_qs.filter(updated_at__gt=last_cluster.created_at)
+    new_qs = _new_public_embeddings(last_cluster.created_at if last_cluster else None)
 
     new_count = new_qs.count()
     print(f"Incremental clustering: {new_count} new embeddings since last run")
