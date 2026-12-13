@@ -3,7 +3,9 @@
 from collections import Counter
 from uuid import UUID
 
-from stixify.web.models import File, TLP_Levels
+from django.db.models import Exists, OuterRef
+
+from stixify.web.models import File, Job, JobState, JobType, TLP_Levels
 
 
 PAIR_LABELS = {"same_incident", "different_incident", "restricted_input"}
@@ -90,9 +92,14 @@ def public_review_evidence(pairs):
 
     candidates = {pk for left, right, label in pairs
                   if label != "restricted_input" for pk in (left, right)}
-    rows = File.objects.filter(pk__in=candidates, tlp_level__in=(
-        TLP_Levels.CLEAR, TLP_Levels.GREEN,
-    )).values_list("pk", "name", "summary")
+    published_import = Job.objects.filter(
+        file_id=OuterRef("pk"), type=JobType.IMPORT_FILE, state=JobState.COMPLETED,
+    )
+    rows = File.objects.filter(
+        Exists(published_import),
+        pk__in=candidates,
+        tlp_level__in=(TLP_Levels.CLEAR, TLP_Levels.GREEN),
+    ).values_list("pk", "name", "summary")
     public = {
         pk: {
             "id": str(pk),
