@@ -15,7 +15,7 @@ from django.db import transaction
 from stixify.web.models import TLP_Levels
 
 from .candidates import candidate_scores, select_candidates
-from .evaluation import score_reviewed_pairs
+from .evaluation import reviewed_shortlist_ranks, score_reviewed_pairs
 from .models import DocumentEmbedding, Cluster
 
 
@@ -154,8 +154,12 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
             scores = candidate_scores(candidate_groups, ids, vectors, evidence)
             limit = settings.CLASSIFIER_MAX_LABEL_CALLS
             eligible = {label: candidate_groups[label] for label in scores}
-            selected = select_candidates(candidate_groups, scores, limit)
-            support_first = select_candidates(candidate_groups, scores, limit, prioritize_support=True)
+            ranked = select_candidates(candidate_groups, scores, len(scores))
+            ranked_by_support = select_candidates(
+                candidate_groups, scores, len(scores), prioritize_support=True,
+            )
+            selected = dict(list(ranked.items())[:limit])
+            support_first = dict(list(ranked_by_support.items())[:limit])
             result["alternative_fits"].append({
                 "min_cluster_size": size,
                 "min_samples": samples,
@@ -164,6 +168,10 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
                 "eligible_before_label_cap": _summarize_topic_groups(ids, eligible, reviewed_pairs),
                 "within_label_budget": _summarize_topic_groups(ids, selected, reviewed_pairs),
                 "support_first_within_label_budget": _summarize_topic_groups(ids, support_first, reviewed_pairs),
+                "reviewed_pair_call_positions": {
+                    "coherence_first": reviewed_shortlist_ranks(reviewed_pairs, ranked),
+                    "support_first": reviewed_shortlist_ranks(reviewed_pairs, ranked_by_support),
+                },
             })
     return result
 

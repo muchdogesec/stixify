@@ -218,3 +218,21 @@ def test_review_evidence_bounds_number_of_pairs_before_querying():
 
     with pytest.raises(ValueError, match="Review at most"):
         public_review_evidence([(uuid4(), uuid4(), "same_incident")] * (MAX_REVIEW_PAIRS + 1))
+
+
+def test_reviewed_shortlist_ranks_omit_restricted_and_unassigned_pairs():
+    from stixify.classifier.evaluation import reviewed_shortlist_ranks
+
+    early_left, early_right, later_left, later_right, unassigned = (uuid4() for _ in range(5))
+    ranked = {17: [early_left, early_right], 3: [later_left, later_right]}
+    pairs = parse(
+        (later_left, later_right, "same_incident"),
+        (early_left, early_right, "different_incident"),
+        (later_left, unassigned, "same_incident"),
+        (early_left, later_left, "different_incident"),
+        (early_right, unassigned, "restricted_input"),
+    )
+    assert reviewed_shortlist_ranks(pairs, ranked) == {
+        "same_incident": [2],
+        "different_incident": [1],
+    }
