@@ -79,6 +79,23 @@ def score_reviewed_pairs(pairs, public_embeddings, groups):
     }
 
 
+def reviewed_shortlist_ranks(pairs, ranked_groups):
+    """Return the call position of each grouped public pair without report IDs."""
+    position = {
+        report_id: rank
+        for rank, members in enumerate(ranked_groups.values(), start=1)
+        for report_id in members
+    }
+    ranks = {"same_incident": [], "different_incident": []}
+    for left, right, expected in pairs:
+        if expected not in ranks:
+            continue
+        left_rank = position.get(left)
+        if left_rank is not None and left_rank == position.get(right):
+            ranks[expected].append(left_rank)
+    return {expected: sorted(positions) for expected, positions in ranks.items()}
+
+
 MAX_REVIEW_PAIRS = 50
 MAX_REVIEW_SUMMARY_CHARS = 1200
 
