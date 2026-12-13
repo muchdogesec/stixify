@@ -17,10 +17,10 @@ def source_hosts(sources):
     return hosts
 
 
-def select_candidates(groups, ids, vectors, evidence, limit):
+def candidate_scores(groups, ids, vectors, evidence):
     """Keep coherent groups with at least two distinct, sourced originals."""
     by_id = dict(zip(ids, vectors))
-    ranked = []
+    scores = {}
     for label, members in groups.items():
         hosts = set()
         independent = []
@@ -42,7 +42,14 @@ def select_candidates(groups, ids, vectors, evidence, limit):
             continue
         centroid = (sample / norms[:, None]).mean(axis=0)
         coherence = float(np.dot(centroid, centroid))
-        ranked.append((-coherence, -len(independent), label))
+        scores[label] = (len(independent), coherence)
 
-    ranked.sort()
-    return {label: groups[label] for _, _, label in ranked[:limit]}
+    return scores
+
+
+def select_candidates(groups, scores, limit, *, prioritize_support=False):
+    if prioritize_support:
+        ranked = sorted(scores, key=lambda label: (-scores[label][0], -scores[label][1], label))
+    else:
+        ranked = sorted(scores, key=lambda label: (-scores[label][1], -scores[label][0], label))
+    return {label: groups[label] for label in ranked[:limit]}
