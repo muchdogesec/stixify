@@ -139,3 +139,12 @@ def rank_by_shared_phrases(groups, vectors, evidence):
         return max(0.0, total / (count * (count - 1)))
 
     return dict(sorted(groups.items(), key=lambda item: -overlap(item[1])))
+
+
+def interleave_candidate_rankings(primary, secondary):
+    """Alternate the rank positions of two orderings of the same candidates."""
+    return {
+        label: primary[label]
+        for pair in zip(primary, secondary, strict=True)
+        for label in pair
+    }
