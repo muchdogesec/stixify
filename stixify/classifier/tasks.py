@@ -41,6 +41,8 @@ def _load_reusable_model(model_path):
     if not os.path.exists(model_path):
         return None
     saved = joblib.load(model_path)
+    if saved.get("reviewed_selection"):
+        return saved
     training_ids = set(saved.get("training_document_ids", ()))
     if not training_ids:
         return None
@@ -77,6 +79,7 @@ def run_clustering(
     workers: int = 12,
     should_cancel=None,
     review_checkpoint=None,
+    reviewed_selection=None,
 ):
     """Cluster public report embeddings, create clusters, and label them.
 
@@ -90,14 +93,20 @@ def run_clustering(
     """
     model_path = settings.CLASSIFIER_MODEL_PATH + ".public-v1"
 
+    if reviewed_selection and (not force or not review_checkpoint):
+        raise ValueError("Ranked topic publication requires a reviewed checkpoint and full rebuild.")
+
     saved = None if force else _load_reusable_model(model_path)
+    if saved and saved.get("reviewed_selection"):
+        print("Reviewed topics require a new preview before membership changes.")
+        return
     print(f"Starting {'full' if saved is None else 'incremental'} clustering run (force={force}) with min_cluster_size={min_cluster_size} and workers={workers}")
 
     if should_cancel and should_cancel():
         raise ClusteringCancelled("clustering cancelled before start")
 
     if saved is None:
-        _run_full_clustering(model_path, min_cluster_size, workers, should_cancel, review_checkpoint)
+        _run_full_clustering(model_path, min_cluster_size, workers, should_cancel, review_checkpoint, reviewed_selection)
     else:
         _run_incremental_clustering(model_path, saved, workers, should_cancel)
 
@@ -155,7 +164,7 @@ def _topic_label_samples(groups):
     }
 
 
-def _topic_review_checkpoint(ids, groups, samples, min_cluster_size):
+def _topic_review_checkpoint(ids, groups, samples, min_cluster_size, reviewed_selection=None):
     payload = {
         "version": 1,
         "embedding_ids": sorted(map(str, ids)),
@@ -163,31 +172,69 @@ def _topic_review_checkpoint(ids, groups, samples, min_cluster_size):
             (sorted(map(str, members)), samples[label]) for label, members in groups.items()
         ),
         "min_cluster_size": min_cluster_size,
+        "reviewed_selection": reviewed_selection,
         "label_call_limit": settings.CLASSIFIER_MAX_LABEL_CALLS,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
-def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE, reviewed_pairs=None):
+def _public_ranking_evidence(ids):
+    evidence = {}
+    titles = {}
+    public_text = {}
+    for pk, digest, sources, title, summary in public_embeddings().filter(pk__in=ids).values_list(
+        "pk", "file__original_sha256", "file__sources", "file__name", "file__summary",
+    ):
+        evidence[pk] = (digest, sources)
+        titles[pk] = title
+        public_text[pk] = f"{title or ''} {(summary or '')[:1200]}"
+    phrase_evidence = phrase_vectors(public_text)
+    return evidence, titles, phrase_evidence
+
+
+def _review_rankings(support_ranking, titles, phrase_evidence, evidence):
+    edition_guarded = exclude_conflicting_editions(support_ranking, titles)
+    phrase_ranked = rank_by_shared_phrases(edition_guarded, phrase_evidence, evidence)
+    return edition_guarded, phrase_ranked, interleave_candidate_rankings(edition_guarded, phrase_ranked)
+
+
+def _fit_reviewed_shortlist(ids, vectors, selection, *, prediction_data):
+    clusterer, groups = _fit_topic_groups(
+        ids, vectors, 2, min_samples=2, selection=selection, prediction_data=prediction_data,
+    )
+    evidence, titles, phrase_evidence = _public_ranking_evidence(ids)
+    scores = candidate_scores(groups, ids, vectors, evidence)
+    ranked = select_candidates(groups, scores, len(scores), prioritize_support=True)
+    _, _, interleaved = _review_rankings(ranked, titles, phrase_evidence, evidence)
+    return clusterer, dict(list(interleaved.items())[:settings.CLASSIFIER_MAX_LABEL_CALLS])
+
+
+def preview_topic_clusters(
+    min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE, reviewed_pairs=None, reviewed_selection=None,
+):
     ids, vectors = _public_topic_inputs()
-    _, groups = _fit_topic_groups(ids, vectors, min_cluster_size, prediction_data=False)
+    if reviewed_selection:
+        min_cluster_size = 2
+        _, groups = _fit_reviewed_shortlist(ids, vectors, reviewed_selection, prediction_data=False)
+    else:
+        _, groups = _fit_topic_groups(ids, vectors, min_cluster_size, prediction_data=False)
     result = _summarize_topic_groups(ids, groups, reviewed_pairs)
     result["review_checkpoint"] = _topic_review_checkpoint(
-        ids, groups, _topic_label_samples(groups), min_cluster_size,
+        ids, groups, _topic_label_samples(groups), min_cluster_size, reviewed_selection,
     )
+    if reviewed_selection:
+        result["reviewed_selection"] = reviewed_selection
+        member_ids = {member for members in groups.values() for member in members}
+        report_ids = dict(public_embeddings().filter(pk__in=member_ids).values_list("pk", "file__pk"))
+        if len(report_ids) != len(member_ids):
+            raise RuntimeError("Public topic inputs changed during preview. Run the preview again.")
+        result["candidate_report_ids"] = [
+            sorted(str(report_ids[member]) for member in members) for members in groups.values()
+        ]
     if reviewed_pairs is not None:
         result["input_eligibility"] = public_input_eligibility(ids)
-        evidence = {}
-        titles = {}
-        public_text = {}
-        for pk, digest, sources, title, summary in public_embeddings().filter(pk__in=ids).values_list(
-            "pk", "file__original_sha256", "file__sources", "file__name", "file__summary",
-        ):
-            evidence[pk] = (digest, sources)
-            titles[pk] = title
-            public_text[pk] = f"{title or ''} {(summary or '')[:1200]}"
-        phrase_evidence = phrase_vectors(public_text)
+        evidence, titles, phrase_evidence = _public_ranking_evidence(ids)
         result["alternative_fits"] = []
         for size, samples, selection in ((4, 2, "eom"), (2, 2, "eom"), (2, 2, "leaf")):
             _, candidate_groups = _fit_topic_groups(
@@ -202,11 +249,11 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
             )
             selected = dict(list(ranked.items())[:limit])
             support_first = dict(list(ranked_by_support.items())[:limit])
-            edition_guarded = exclude_conflicting_editions(ranked_by_support, titles)
+            edition_guarded, phrase_ranked, interleaved = _review_rankings(
+                ranked_by_support, titles, phrase_evidence, evidence,
+            )
             edition_shortlist = dict(list(edition_guarded.items())[:limit])
-            phrase_ranked = rank_by_shared_phrases(edition_guarded, phrase_evidence, evidence)
             phrase_shortlist = dict(list(phrase_ranked.items())[:limit])
-            interleaved = interleave_candidate_rankings(edition_guarded, phrase_ranked)
             interleaved_shortlist = dict(list(interleaved.items())[:limit])
             result["alternative_fits"].append({
                 "min_cluster_size": size,
@@ -232,10 +279,19 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
 
 
 def _run_full_clustering(
-    model_path: str, min_cluster_size: int, workers: int, should_cancel=None, review_checkpoint=None,
+    model_path: str, min_cluster_size: int, workers: int, should_cancel=None, review_checkpoint=None, reviewed_selection=None,
 ):
     """Fit HDBSCAN on public embeddings, persist model, recreate clusters."""
-    clusterer, ids, label_to_members = _fit_public_topics(min_cluster_size, should_cancel)
+    if reviewed_selection:
+        min_cluster_size = 2
+        ids, vectors = _public_topic_inputs()
+        clusterer, label_to_members = _fit_reviewed_shortlist(
+            ids, vectors, reviewed_selection, prediction_data=True,
+        )
+        if not label_to_members:
+            raise RuntimeError("The reviewed ranking has no publishable candidates.")
+    else:
+        clusterer, ids, label_to_members = _fit_public_topics(min_cluster_size, should_cancel)
     if clusterer is None:
         if review_checkpoint:
             raise RuntimeError("Public topic candidates changed after review. Run the preview again.")
@@ -245,7 +301,7 @@ def _run_full_clustering(
 
     samples = _topic_label_samples(label_to_members)
     if review_checkpoint and review_checkpoint != _topic_review_checkpoint(
-        ids, label_to_members, samples, min_cluster_size,
+        ids, label_to_members, samples, min_cluster_size, reviewed_selection,
     ):
         raise RuntimeError("Public topic candidates changed after review. Run the preview again.")
     labels = _label_samples(samples, workers, should_cancel)
@@ -259,7 +315,7 @@ def _run_full_clustering(
             raise RuntimeError("Public topic inputs changed during labeling. Run the build again.")
         if review_checkpoint and review_checkpoint != _topic_review_checkpoint(
             public_embeddings().values_list("pk", flat=True), label_to_members,
-            _topic_label_samples(label_to_members), min_cluster_size,
+            _topic_label_samples(label_to_members), min_cluster_size, reviewed_selection,
         ):
             raise RuntimeError("Public topic inputs changed during labeling. Run the preview again.")
         old_cluster_ids = list(Cluster.objects.values_list("pk", flat=True))
@@ -275,6 +331,7 @@ def _run_full_clustering(
             "clusterer": clusterer,
             "label_to_cluster_id": label_to_cluster_id,
             "training_document_ids": ids,
+            "reviewed_selection": reviewed_selection,
         })
     print(f"Full clustering complete: {len(label_to_members)} clusters created")
 

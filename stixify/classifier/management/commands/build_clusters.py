@@ -35,6 +35,10 @@ class Command(BaseCommand):
             help="Force clustering even if no new embeddings have been added since the last run.",
         )
         parser.add_argument(
+            "--reviewed-selection", choices=("eom", "leaf"),
+            help="Preview or rebuild the cap-limited interleaved two-report shortlist.",
+        )
+        parser.add_argument(
             "--review-checkpoint",
             help="Require the full rebuild to match this public preview digest.",
         )
@@ -51,6 +55,9 @@ class Command(BaseCommand):
             options["preview"] or not options["force"] or not re.fullmatch(r"[0-9a-f]{64}", review_checkpoint)
         ):
             raise CommandError("--review-checkpoint requires a preview digest and --force")
+        reviewed_selection = options["reviewed_selection"]
+        if reviewed_selection and not options["preview"] and not review_checkpoint:
+            raise CommandError("--reviewed-selection requires --review-checkpoint when publishing")
         evaluation_file = options["evaluation_file"]
         if evaluation_file and not options["preview"]:
             raise CommandError("--evaluation-file requires --preview")
@@ -69,7 +76,9 @@ class Command(BaseCommand):
                 except ValueError as exc:
                     raise CommandError(str(exc)) from exc
             else:
-                result = tasks.preview_topic_clusters(reviewed_pairs=reviewed_pairs)
+                result = tasks.preview_topic_clusters(
+                    reviewed_pairs=reviewed_pairs, reviewed_selection=reviewed_selection,
+                )
             self.stdout.write(json.dumps(result))
             return
 
@@ -81,5 +90,6 @@ class Command(BaseCommand):
             force=force,
             workers=workers,
             review_checkpoint=review_checkpoint,
+            reviewed_selection=reviewed_selection,
         )
         self.stdout.write(self.style.SUCCESS("Done."))

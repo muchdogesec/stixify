@@ -511,6 +511,46 @@ def test_full_topic_rebuild_replaces_topics_with_labelled_members(tmp_path, post
 
 
 @pytest.mark.django_db
+def test_ranked_publication_matches_review_and_requires_review_for_updates(settings, tmp_path, posts_with_clusters):
+    from stixify.classifier.tasks import preview_topic_clusters, run_clustering
+
+    settings.CLASSIFIER_MODEL_PATH = str(tmp_path / "model")
+    settings.CLASSIFIER_MAX_LABEL_CALLS = 1
+    first, _, data = posts_with_clusters
+    ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
+    evidence = {
+        ids[0]: ("a" * 64, ["https://source-one.example/report"]),
+        ids[1]: ("b" * 64, ["https://source-two.example/report"]),
+    }
+    with (
+        patch("stixify.classifier.tasks._fit_topic_groups", return_value=(object(), {0: ids})) as fit,
+        patch("stixify.classifier.tasks._public_ranking_evidence", return_value=(evidence, {}, {})),
+        patch("stixify.classifier.tasks._label_cluster", return_value={"label": "Reviewed incident"}) as label,
+    ):
+        preview = preview_topic_clusters(reviewed_selection="eom")
+        assert preview["candidate_report_ids"] == [sorted(map(str, ids))]
+        assert preview["provider_calls_required"] == 1
+        label.assert_not_called()
+        with pytest.raises(RuntimeError, match="candidates changed after review"):
+            run_clustering(force=True, workers=1, reviewed_selection="leaf",
+                           review_checkpoint=preview["review_checkpoint"])
+        label.assert_not_called()
+
+        run_clustering(force=True, workers=1, reviewed_selection="eom",
+                       review_checkpoint=preview["review_checkpoint"])
+        published = Cluster.objects.get()
+        assert set(published.members.values_list("pk", flat=True)) == set(ids)
+        assert label.call_count == 1
+
+        File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.AMBER)
+        fit.reset_mock()
+        run_clustering()
+        fit.assert_not_called()
+        assert label.call_count == 1
+        assert Cluster.objects.get().pk == published.pk
+
+
+@pytest.mark.django_db
 def test_public_input_audit_counts_restricted_and_incomplete_embeddings(posts_with_clusters):
     from stixify.classifier.evaluation import public_input_eligibility
 
