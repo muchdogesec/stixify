@@ -93,8 +93,10 @@ def run_clustering(
     """
     model_path = settings.CLASSIFIER_MODEL_PATH + ".public-v1"
 
-    if reviewed_selection and (not force or not review_checkpoint):
-        raise ValueError("Ranked topic publication requires a reviewed checkpoint and full rebuild.")
+    if (settings.REQUIRE_TOPIC_REVIEW_CHECKPOINT or reviewed_selection) and (
+        not force or not review_checkpoint
+    ):
+        raise ValueError("Topic publication requires a reviewed checkpoint and full rebuild.")
 
     saved = None if force else _load_reusable_model(model_path)
     if saved and saved.get("reviewed_selection"):

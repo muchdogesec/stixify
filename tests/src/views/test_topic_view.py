@@ -294,6 +294,30 @@ def test_build_clusters_action(client, celery_eager):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("force", [False, True])
+def test_hosted_build_route_requires_the_reviewed_workflow(client, settings, force):
+    settings.REQUIRE_TOPIC_REVIEW_CHECKPOINT = True
+    with patch("stixify.web.topics.build_topic_clusters.si") as enqueue:
+        response = client.patch("/api/v1/topics/build_clusters/", {"force": force}, content_type="application/json")
+    assert response.status_code == 409
+    assert not ob_models.Job.objects.filter(type=ob_models.JobType.BUILD_CLUSTERS).exists()
+    enqueue.assert_not_called()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_hosted_worker_requires_a_reviewed_checkpoint(settings, force):
+    from stixify.classifier.tasks import run_clustering
+
+    settings.REQUIRE_TOPIC_REVIEW_CHECKPOINT = True
+    with patch("stixify.classifier.tasks._run_full_clustering") as rebuild:
+        with pytest.raises(ValueError, match="requires a reviewed checkpoint"):
+            run_clustering(force=force)
+        rebuild.assert_not_called()
+        run_clustering(force=True, review_checkpoint="a" * 64)
+        rebuild.assert_called_once()
+
+
+@pytest.mark.django_db
 def test_topic_file_filter_cannot_match_a_private_member(client, posts_with_clusters):
     first, second, data = posts_with_clusters
     File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.AMBER)
