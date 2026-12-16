@@ -1,6 +1,7 @@
 import textwrap
 import uuid
 
+from django.conf import settings
 from django.db.models import Count, F, Q
 from django_filters.rest_framework import FilterSet, filters
 from drf_spectacular.utils import extend_schema, extend_schema_field, extend_schema_view
@@ -105,7 +106,11 @@ class SimilarFileSerializer(serializers.Serializer):
             """
         ),
         request=TopicBuildSerializer,
-        responses={201: BaseJobSerializer, 400: api_schema.DEFAULT_400_ERROR},
+        responses={
+            201: BaseJobSerializer,
+            400: api_schema.DEFAULT_400_ERROR,
+            409: api_schema.DEFAULT_400_ERROR,
+        },
     ),
 )
 class TopicView(
@@ -160,6 +165,12 @@ class TopicView(
     @decorators.action(methods=["PATCH"], detail=False, url_path="build_clusters")
     def build_clusters(self, request, *args, **kwargs):
         from .serializers import JobSerializer
+
+        if settings.REQUIRE_TOPIC_REVIEW_CHECKPOINT:
+            return Response(
+                {"detail": "Publish topics through the reviewed workflow."},
+                status=status.HTTP_409_CONFLICT,
+            )
 
         s = TopicBuildSerializer(data=request.data)
         s.is_valid(raise_exception=True)
