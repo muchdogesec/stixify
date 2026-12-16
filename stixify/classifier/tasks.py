@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from collections import Counter, defaultdict
 from tempfile import NamedTemporaryFile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List
@@ -24,7 +25,7 @@ from .candidates import (
 from .evaluation import (
     completed_original_import, public_input_eligibility, reviewed_shortlist_ranks, score_reviewed_pairs,
 )
-from .models import DocumentEmbedding, Cluster
+from .models import DocumentEmbedding, Cluster, published_topics
 
 
 PUBLIC_LEVELS = (TLP_Levels.CLEAR, TLP_Levels.GREEN)
@@ -212,6 +213,49 @@ def _fit_reviewed_shortlist(ids, vectors, selection, *, prediction_data):
     return clusterer, dict(list(interleaved.items())[:settings.CLASSIFIER_MAX_LABEL_CALLS])
 
 
+def _public_membership_changes(groups):
+    # Candidate numbers are one-based positions in the ranked artifact.
+    candidate_by_member = {
+        member: number
+        for number, members in enumerate(groups.values(), start=1)
+        for member in members
+    }
+    current_members = defaultdict(set)
+    rows = DocumentEmbedding.objects.filter(
+        clusters__in=published_topics(), file__tlp_level__in=PUBLIC_LEVELS,
+    ).values_list("clusters__pk", "pk")
+    for topic_id, member in rows.iterator(chunk_size=2000):
+        current_members[topic_id].add(member)
+
+    topics = []
+    candidate_topic_counts = Counter()
+    previously_published_members = set()
+    for topic_id, members in sorted(current_members.items()):
+        previously_published_members.update(members)
+        overlaps = Counter(candidate_by_member[member] for member in members if member in candidate_by_member)
+        candidate_topic_counts.update(overlaps.keys())
+        topics.append({
+            "topic_id": str(topic_id),
+            "public_reports": len(members),
+            "reports_omitted": len(members) - sum(overlaps.values()),
+            "overlaps": [
+                {"candidate_number": number, "reports": count}
+                for number, count in sorted(overlaps.items())
+            ],
+        })
+
+    return {
+        "published_topics": topics,
+        "split_topic_count": sum(len(topic["overlaps"]) > 1 for topic in topics),
+        "retired_topic_count": sum(not topic["overlaps"] for topic in topics),
+        "merge_candidate_numbers": sorted(number for number, count in candidate_topic_counts.items() if count > 1),
+        "new_candidate_numbers": [
+            number for number in range(1, len(groups) + 1) if number not in candidate_topic_counts
+        ],
+        "reports_new_to_topics": len(candidate_by_member.keys() - previously_published_members),
+    }
+
+
 def preview_topic_clusters(
     min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE, reviewed_pairs=None, reviewed_selection=None,
 ):
@@ -234,6 +278,7 @@ def preview_topic_clusters(
         result["candidate_report_ids"] = [
             sorted(str(report_ids[member]) for member in members) for members in groups.values()
         ]
+        result["membership_changes"] = _public_membership_changes(groups)
     if reviewed_pairs is not None:
         result["input_eligibility"] = public_input_eligibility(ids)
         evidence, titles, phrase_evidence = _public_ranking_evidence(ids)

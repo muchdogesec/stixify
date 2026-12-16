@@ -2,14 +2,13 @@ import textwrap
 import uuid
 
 from django.conf import settings
-from django.db.models import Count, F, Q
 from django_filters.rest_framework import FilterSet, filters
 from drf_spectacular.utils import extend_schema, extend_schema_field, extend_schema_view
 from rest_framework import decorators, mixins, status, viewsets, serializers
 from rest_framework.response import Response
 from stixify.web.serializers import BaseJobSerializer
 
-from stixify.classifier.models import Cluster
+from stixify.classifier.models import Cluster, published_topics
 from stixify.worker.topics import build_topic_clusters
 
 from . import autoschema as api_schema
@@ -144,17 +143,7 @@ class TopicView(
             )
 
     def get_queryset(self):
-        return (
-            Cluster.objects.annotate(
-                files_count=Count(
-                    "members__file",
-                    filter=Q(members__file__tlp_level__in=(models.TLP_Levels.CLEAR, models.TLP_Levels.GREEN)),
-                    distinct=True,
-                ),
-            )
-            .filter(public_member_count__gt=0, public_member_count=F("files_count"))
-            .exclude(label="")
-        )
+        return published_topics()
 
     def get_serializer_class(self):
         if self.action == "retrieve":

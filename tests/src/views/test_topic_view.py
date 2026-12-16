@@ -641,3 +641,54 @@ def test_incremental_topics_admit_imports_completed_after_the_last_fit(posts_wit
     original.completion_time = timezone.now()
     original.save(update_fields=["state", "completion_time"])
     assert list(_new_public_embeddings(since).values_list("pk", flat=True)) == [uuid.UUID(str(first.embedding_id))]
+
+
+@pytest.mark.django_db
+def test_preview_membership_changes_show_public_merges_splits_and_omissions(posts_with_clusters):
+    from stixify.classifier.tasks import _public_membership_changes
+
+    _, _, data = posts_with_clusters
+    first, second = (uuid.UUID(data[key].pk) for key in ("emb1", "emb2"))
+    result = _public_membership_changes({8: {first}, 3: {second}})
+    assert result == {
+        "published_topics": [
+            {
+                "topic_id": str(CLUSTER_1_ID),
+                "public_reports": 2,
+                "reports_omitted": 0,
+                "overlaps": [{"candidate_number": 1, "reports": 1}, {"candidate_number": 2, "reports": 1}],
+            },
+            {
+                "topic_id": str(CLUSTER_2_ID),
+                "public_reports": 1,
+                "reports_omitted": 0,
+                "overlaps": [{"candidate_number": 2, "reports": 1}],
+            },
+        ],
+        "split_topic_count": 1,
+        "retired_topic_count": 0,
+        "merge_candidate_numbers": [2],
+        "new_candidate_numbers": [],
+        "reports_new_to_topics": 0,
+    }
+
+    result = _public_membership_changes({8: {first}})
+    assert result["retired_topic_count"] == 1
+    assert [topic["reports_omitted"] for topic in result["published_topics"]] == [1, 1]
+
+
+@pytest.mark.django_db
+def test_membership_changes_omit_a_withdrawn_topic_and_unlabelled_topics(posts_with_clusters):
+    from stixify.classifier.tasks import _public_membership_changes
+
+    first, _, data = posts_with_clusters
+    File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.AMBER)
+
+    result = _public_membership_changes({0: {uuid.UUID(data["emb2"].pk)}})
+    assert result["published_topics"] == [{
+        "topic_id": str(CLUSTER_2_ID),
+        "public_reports": 1,
+        "reports_omitted": 0,
+        "overlaps": [{"candidate_number": 1, "reports": 1}],
+    }]
+    assert result["merge_candidate_numbers"] == []
