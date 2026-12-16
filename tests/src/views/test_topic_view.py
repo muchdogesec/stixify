@@ -511,20 +511,37 @@ def test_full_topic_rebuild_replaces_topics_with_labelled_members(tmp_path, post
 
 
 @pytest.mark.django_db
-def test_ranked_publication_matches_review_and_requires_review_for_updates(settings, tmp_path, posts_with_clusters):
+def test_ranked_publication_and_withdrawal(client, settings, tmp_path, posts_with_clusters, more_files):
     from stixify.classifier.tasks import preview_topic_clusters, run_clustering
 
     settings.CLASSIFIER_MODEL_PATH = str(tmp_path / "model")
     settings.CLASSIFIER_MAX_LABEL_CALLS = 1
-    first, _, data = posts_with_clusters
+    first, second, data = posts_with_clusters
     ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
-    evidence = {
-        ids[0]: ("a" * 64, ["https://source-one.example/report"]),
-        ids[1]: ("b" * 64, ["https://source-two.example/report"]),
-    }
+    File.objects.filter(pk=first.pk).update(
+        original_sha256="a" * 64, sources=["https://source-one.example/report"],
+    )
+    File.objects.filter(pk=second.pk).update(
+        original_sha256="b" * 64, sources=["https://source-two.example/report"],
+    )
+    private = more_files[2]
+    foreign_identity = type(first.identity).objects.create(
+        id=f"identity--{uuid.uuid4()}", created=first.identity.created,
+        modified=first.identity.modified, stix={**first.identity.stix, "name": "Other team"},
+    )
+    embedding = DocumentEmbedding.objects.create(id=private.pk, text="Private evidence", embedding=VEC1)
+    File.objects.filter(pk=private.pk).update(
+        identity=foreign_identity, embedding=embedding, tlp_level=ob_models.TLP_Levels.AMBER,
+        original_sha256="c" * 64, sources=["https://source-three.example/report"],
+    )
+    ob_models.Job.objects.create(file=private, state=ob_models.JobState.COMPLETED)
+
+    def fit_public_only(eligible_ids, vectors, *args, **kwargs):
+        assert set(eligible_ids) == set(ids)
+        return object(), {0: ids}
+
     with (
-        patch("stixify.classifier.tasks._fit_topic_groups", return_value=(object(), {0: ids})) as fit,
-        patch("stixify.classifier.tasks._public_ranking_evidence", return_value=(evidence, {}, {})),
+        patch("stixify.classifier.tasks._fit_topic_groups", side_effect=fit_public_only) as fit,
         patch("stixify.classifier.tasks._label_cluster", return_value={"label": "Reviewed incident"}) as label,
     ):
         preview = preview_topic_clusters(reviewed_selection="eom")
@@ -541,6 +558,12 @@ def test_ranked_publication_matches_review_and_requires_review_for_updates(setti
         published = Cluster.objects.get()
         assert set(published.members.values_list("pk", flat=True)) == set(ids)
         assert label.call_count == 1
+        assert "Private evidence" not in label.call_args.args[0]
+        topic_url = f"/api/v1/topics/{published.pk}/"
+        visible = client.get(topic_url)
+        assert visible.status_code == 200
+        assert {row["id"] for row in visible.json()["files"]} == set(map(str, ids))
+        assert client.get("/api/v1/topics/", {"file_id": private.pk}).data["total_results_count"] == 0
 
         File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.AMBER)
         fit.reset_mock()
@@ -548,6 +571,8 @@ def test_ranked_publication_matches_review_and_requires_review_for_updates(setti
         fit.assert_not_called()
         assert label.call_count == 1
         assert Cluster.objects.get().pk == published.pk
+        assert client.get(topic_url).status_code == 404
+        assert client.get("/api/v1/topics/", {"file_id": second.pk}).data["total_results_count"] == 0
 
 
 @pytest.mark.django_db
