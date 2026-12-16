@@ -258,3 +258,21 @@ def test_edition_guard_only_abstains_for_conflicting_years_of_the_same_series():
         9: "Long Run Threat Outlook 2026",
     }
     assert list(exclude_conflicting_editions(groups, titles)) == [20, 30, 40, 50]
+
+
+def test_phrase_ranking_prioritizes_distinct_reports_with_uncommon_shared_evidence():
+    from stixify.classifier.candidates import phrase_vectors, rank_by_shared_phrases
+
+    texts = {
+        1: "Security update. Cedar ferry terminal outage",
+        2: "Security update. Cedar ferry terminal restored",
+        3: "Security update. Lakeside election operations",
+        4: "Security update. Morning railway briefing",
+        5: "Security update. Cedar ferry terminal outage",
+    }
+    evidence = {doc_id: (f"original-{doc_id}", []) for doc_id in texts}
+    evidence[5] = evidence[1]
+    groups = {10: [3, 4], 20: [1, 5], 30: [1, 2]}
+    vectors = phrase_vectors(texts)
+
+    assert list(rank_by_shared_phrases(groups, vectors, evidence)) == [30, 10, 20]

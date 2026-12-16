@@ -1,6 +1,8 @@
 """Rank incident candidates using public source corroboration before labelling."""
 
+from collections import Counter
 import json
+from math import log, sqrt
 import re
 from urllib.parse import urlsplit
 
@@ -95,3 +97,45 @@ def select_candidates(groups, scores, limit, *, prioritize_support=False):
     else:
         ranked = sorted(scores, key=lambda label: (-scores[label][1], -scores[label][0], label))
     return {label: groups[label] for label in ranked[:limit]}
+
+def phrase_vectors(text_by_report):
+    """Weight shared phrases by their frequency in the eligible report corpus."""
+    phrases = {}
+    frequency = Counter()
+    for report, text in text_by_report.items():
+        words = re.findall(r"[^\W_]+", text.casefold())
+        pairs = set(zip(words, words[1:]))
+        phrases[report] = pairs
+        frequency.update(pairs)
+
+    corpus_size = len(phrases)
+    weights = {pair: log((corpus_size + 1) / (count + 1)) for pair, count in frequency.items()}
+    vectors = {}
+    for report, pairs in phrases.items():
+        norm = sqrt(sum(weights[pair] ** 2 for pair in sorted(pairs)))
+        vectors[report] = {pair: weights[pair] / norm for pair in sorted(pairs)} if norm else {}
+    return vectors
+
+
+def rank_by_shared_phrases(groups, vectors, evidence):
+    """Rank candidates by mean phrase overlap across distinct known originals."""
+    def overlap(members):
+        sum_by_phrase = Counter()
+        seen_digests = set()
+        for member in members:
+            digest, _ = evidence.get(member, (None, None))
+            vector = vectors.get(member)
+            if not digest or digest in seen_digests or not vector:
+                continue
+            seen_digests.add(digest)
+            sum_by_phrase.update(vector)
+
+        count = len(seen_digests)
+        if count < 2:
+            return 0.0
+        # For unit vectors, squared norm of their sum is count plus the sum
+        # of all ordered pair dot products.
+        total = sum(value ** 2 for value in sum_by_phrase.values()) - count
+        return max(0.0, total / (count * (count - 1)))
+
+    return dict(sorted(groups.items(), key=lambda item: -overlap(item[1])))
