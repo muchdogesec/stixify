@@ -326,3 +326,6 @@ CORE_REPORT_COMPLETION_IDENTITIES = frozenset(
     for identity in os.getenv("CORE_REPORT_COMPLETION_IDENTITIES", "").split(",")
     if identity.strip()
 )
+
+CORE_REPORT_STAGE_NOTICE_TEAM = os.getenv("CORE_REPORT_STAGE_NOTICE_TEAM", "").strip().lower()
+CORE_REPORT_STAGE_NOTICE_LABEL = os.getenv("CORE_REPORT_STAGE_NOTICE_LABEL", "").strip()
