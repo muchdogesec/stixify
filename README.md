@@ -6,6 +6,9 @@
 
 We offer a fully hosted web version of Stixify which includes many additional features over those in this codebase. [You can find out more about the web version here](https://www.stixify.com/).
 
+- [Convert a PDF to STIX 2.1](https://www.stixify.com/guides/pdf-to-stix/)
+- [Verify extracted objects against report evidence](https://www.stixify.com/guides/verify-report-evidence/)
+
 ## Overview
 
 ![](docs/stixify.png)
