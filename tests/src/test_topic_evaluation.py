@@ -276,3 +276,16 @@ def test_phrase_ranking_prioritizes_distinct_reports_with_uncommon_shared_eviden
     vectors = phrase_vectors(texts)
 
     assert list(rank_by_shared_phrases(groups, vectors, evidence)) == [30, 10, 20]
+
+
+def test_interleaved_ranking_uses_both_signals_without_spending_twice_on_a_candidate():
+    from stixify.classifier.candidates import interleave_candidate_rankings
+
+    candidates = {1: [10, 11], 2: [12, 13], 3: [14, 15], 4: [16, 17], 5: [18, 19]}
+    by_support = {key: candidates[key] for key in (1, 2, 3, 4, 5)}
+    by_phrase = {key: candidates[key] for key in (1, 5, 4, 3, 2)}
+
+    combined = interleave_candidate_rankings(by_support, by_phrase)
+    assert list(combined) == [1, 2, 5, 3, 4]
+    assert list(combined)[:3] == [1, 2, 5]
+    assert combined == candidates

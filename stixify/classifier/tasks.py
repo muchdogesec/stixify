@@ -16,7 +16,8 @@ from django.db.models import Exists, Q
 from stixify.web.models import TLP_Levels
 
 from .candidates import (
-    candidate_scores, exclude_conflicting_editions, phrase_vectors, rank_by_shared_phrases, select_candidates,
+    candidate_scores, exclude_conflicting_editions, interleave_candidate_rankings,
+    phrase_vectors, rank_by_shared_phrases, select_candidates,
 )
 from .evaluation import (
     completed_original_import, public_input_eligibility, reviewed_shortlist_ranks, score_reviewed_pairs,
@@ -177,6 +178,8 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
             edition_shortlist = dict(list(edition_guarded.items())[:limit])
             phrase_ranked = rank_by_shared_phrases(edition_guarded, phrase_evidence, evidence)
             phrase_shortlist = dict(list(phrase_ranked.items())[:limit])
+            interleaved = interleave_candidate_rankings(edition_guarded, phrase_ranked)
+            interleaved_shortlist = dict(list(interleaved.items())[:limit])
             result["alternative_fits"].append({
                 "min_cluster_size": size,
                 "min_samples": samples,
@@ -188,11 +191,13 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
                 "conflicting_edition_groups": len(ranked_by_support) - len(edition_guarded),
                 "edition_guarded_within_label_budget": _summarize_topic_groups(ids, edition_shortlist, reviewed_pairs),
                 "phrase_ranked_within_label_budget": _summarize_topic_groups(ids, phrase_shortlist, reviewed_pairs),
+                "interleaved_within_label_budget": _summarize_topic_groups(ids, interleaved_shortlist, reviewed_pairs),
                 "reviewed_pair_call_positions": {
                     "coherence_first": reviewed_shortlist_ranks(reviewed_pairs, ranked),
                     "support_first": reviewed_shortlist_ranks(reviewed_pairs, ranked_by_support),
                     "edition_guarded": reviewed_shortlist_ranks(reviewed_pairs, edition_guarded),
                     "phrase_ranked": reviewed_shortlist_ranks(reviewed_pairs, phrase_ranked),
+                    "interleaved": reviewed_shortlist_ranks(reviewed_pairs, interleaved),
                 },
             })
     return result
