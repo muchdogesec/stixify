@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 
 from django.core.management.base import BaseCommand, CommandError
 
@@ -34,6 +35,10 @@ class Command(BaseCommand):
             help="Force clustering even if no new embeddings have been added since the last run.",
         )
         parser.add_argument(
+            "--review-checkpoint",
+            help="Require the full rebuild to match this public preview digest.",
+        )
+        parser.add_argument(
             "--workers",
             type=int,
             default=12,
@@ -41,6 +46,11 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        review_checkpoint = options["review_checkpoint"]
+        if review_checkpoint is not None and (
+            options["preview"] or not options["force"] or not re.fullmatch(r"[0-9a-f]{64}", review_checkpoint)
+        ):
+            raise CommandError("--review-checkpoint requires a preview digest and --force")
         evaluation_file = options["evaluation_file"]
         if evaluation_file and not options["preview"]:
             raise CommandError("--evaluation-file requires --preview")
@@ -70,5 +80,6 @@ class Command(BaseCommand):
         tasks.run_clustering(
             force=force,
             workers=workers,
+            review_checkpoint=review_checkpoint,
         )
         self.stdout.write(self.style.SUCCESS("Done."))

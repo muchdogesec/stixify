@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 from tempfile import NamedTemporaryFile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -74,6 +76,7 @@ def run_clustering(
     force: bool = False,
     workers: int = 12,
     should_cancel=None,
+    review_checkpoint=None,
 ):
     """Cluster public report embeddings, create clusters, and label them.
 
@@ -94,7 +97,7 @@ def run_clustering(
         raise ClusteringCancelled("clustering cancelled before start")
 
     if saved is None:
-        _run_full_clustering(model_path, min_cluster_size, workers, should_cancel)
+        _run_full_clustering(model_path, min_cluster_size, workers, should_cancel, review_checkpoint)
     else:
         _run_incremental_clustering(model_path, saved, workers, should_cancel)
 
@@ -144,10 +147,35 @@ def _summarize_topic_groups(ids, groups, reviewed_pairs):
     return result
 
 
+def _topic_label_samples(groups):
+    return {
+        label: list(public_embeddings().filter(pk__in=members).order_by("pk")
+                    .values_list("text", flat=True)[: settings.CLASSIFIER_LABEL_SAMPLE_SIZE])
+        for label, members in groups.items()
+    }
+
+
+def _topic_review_checkpoint(ids, groups, samples, min_cluster_size):
+    payload = {
+        "version": 1,
+        "embedding_ids": sorted(map(str, ids)),
+        "topics": sorted(
+            (sorted(map(str, members)), samples[label]) for label, members in groups.items()
+        ),
+        "min_cluster_size": min_cluster_size,
+        "label_call_limit": settings.CLASSIFIER_MAX_LABEL_CALLS,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE, reviewed_pairs=None):
     ids, vectors = _public_topic_inputs()
     _, groups = _fit_topic_groups(ids, vectors, min_cluster_size, prediction_data=False)
     result = _summarize_topic_groups(ids, groups, reviewed_pairs)
+    result["review_checkpoint"] = _topic_review_checkpoint(
+        ids, groups, _topic_label_samples(groups), min_cluster_size,
+    )
     if reviewed_pairs is not None:
         result["input_eligibility"] = public_input_eligibility(ids)
         evidence = {}
@@ -203,19 +231,24 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
     return result
 
 
-def _run_full_clustering(model_path: str, min_cluster_size: int, workers: int, should_cancel=None):
+def _run_full_clustering(
+    model_path: str, min_cluster_size: int, workers: int, should_cancel=None, review_checkpoint=None,
+):
     """Fit HDBSCAN on public embeddings, persist model, recreate clusters."""
     clusterer, ids, label_to_members = _fit_public_topics(min_cluster_size, should_cancel)
     if clusterer is None:
+        if review_checkpoint:
+            raise RuntimeError("Public topic candidates changed after review. Run the preview again.")
         print("Too few public embeddings to fit a topic model")
         return
     _check_label_budget(len(label_to_members))
 
-    labels = _label_samples({
-        label: list(public_embeddings().filter(pk__in=member_ids).order_by("pk")
-                    .values_list("text", flat=True)[: settings.CLASSIFIER_LABEL_SAMPLE_SIZE])
-        for label, member_ids in label_to_members.items()
-    }, workers, should_cancel)
+    samples = _topic_label_samples(label_to_members)
+    if review_checkpoint and review_checkpoint != _topic_review_checkpoint(
+        ids, label_to_members, samples, min_cluster_size,
+    ):
+        raise RuntimeError("Public topic candidates changed after review. Run the preview again.")
+    labels = _label_samples(samples, workers, should_cancel)
 
     # Build the replacement only after all labels are ready. A report may have
     # become restricted while the provider was processing public samples.
@@ -224,6 +257,11 @@ def _run_full_clustering(model_path: str, min_cluster_size: int, workers: int, s
             raise ClusteringCancelled("clustering cancelled before publication")
         if public_embeddings().filter(pk__in=ids).count() != len(ids):
             raise RuntimeError("Public topic inputs changed during labeling. Run the build again.")
+        if review_checkpoint and review_checkpoint != _topic_review_checkpoint(
+            public_embeddings().values_list("pk", flat=True), label_to_members,
+            _topic_label_samples(label_to_members), min_cluster_size,
+        ):
+            raise RuntimeError("Public topic inputs changed during labeling. Run the preview again.")
         old_cluster_ids = list(Cluster.objects.values_list("pk", flat=True))
         label_to_cluster_id = {}
         for label, member_ids in label_to_members.items():

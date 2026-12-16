@@ -373,12 +373,36 @@ def test_topic_preview_counts_candidates_without_publishing_or_labelling(setting
         patch("stixify.classifier.tasks._label_cluster") as provider,
     ):
         hdbscan.return_value.fit_predict.return_value = [0, -1]
-        assert preview_topic_clusters(min_cluster_size=2) == {
+        result = preview_topic_clusters(min_cluster_size=2)
+        assert len(result.pop("review_checkpoint")) == 64
+        assert result == {
             "public_embeddings": 2, "proposed_topics": 1, "unassigned_reports": 1,
             "provider_calls_required": 1, "provider_call_limit": 1,
         }
         provider.assert_not_called()
     assert Cluster.objects.count() == before
+
+
+@pytest.mark.django_db
+def test_review_checkpoint_rejects_changed_samples_before_provider(settings, tmp_path, posts_with_clusters):
+    from stixify.classifier.tasks import _run_full_clustering, preview_topic_clusters
+
+    settings.CLASSIFIER_MAX_LABEL_CALLS = 1
+    _, _, data = posts_with_clusters
+    before = set(Cluster.objects.values_list("pk", flat=True))
+    with (
+        patch("stixify.classifier.tasks.hdbscan.HDBSCAN") as hdbscan,
+        patch("stixify.classifier.tasks._label_samples") as labels,
+    ):
+        hdbscan.return_value.fit_predict.return_value = [0, 0]
+        checkpoint = preview_topic_clusters(min_cluster_size=2)["review_checkpoint"]
+        assert preview_topic_clusters(min_cluster_size=2)["review_checkpoint"] == checkpoint
+        DocumentEmbedding.objects.filter(pk=data["emb1"].pk).update(text="Changed evidence")
+        with pytest.raises(RuntimeError, match="candidates changed after review"):
+            _run_full_clustering(tmp_path / "model", 2, 1, review_checkpoint=checkpoint)
+        labels.assert_not_called()
+
+    assert set(Cluster.objects.values_list("pk", flat=True)) == before
 
 
 @pytest.mark.django_db
@@ -467,17 +491,18 @@ def test_full_topic_rebuild_rolls_back_if_replacing_the_model_fails(tmp_path, po
 def test_full_topic_rebuild_replaces_topics_with_labelled_members(tmp_path, posts_with_clusters):
     import joblib
 
-    from stixify.classifier.tasks import _run_full_clustering
+    from stixify.classifier.tasks import _run_full_clustering, preview_topic_clusters
 
     _, _, data = posts_with_clusters
     ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
     model_path = tmp_path / "model"
 
     with (
-        patch("stixify.classifier.tasks._fit_public_topics", return_value=(object(), ids, {0: ids})),
+        patch("stixify.classifier.tasks._fit_topic_groups", return_value=(object(), {0: ids})),
         patch("stixify.classifier.tasks._label_cluster", return_value={"label": "Verified incident"}),
     ):
-        _run_full_clustering(model_path, min_cluster_size=2, workers=1)
+        checkpoint = preview_topic_clusters(min_cluster_size=2)["review_checkpoint"]
+        _run_full_clustering(model_path, min_cluster_size=2, workers=1, review_checkpoint=checkpoint)
 
     published = Cluster.objects.get()
     assert (published.label, published.public_member_count) == ("Verified incident", 2)
