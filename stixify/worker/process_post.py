@@ -23,6 +23,7 @@ from stixify.worker import pdf_converter, reprocess_checkpoint
 from stixify.worker.pdf_fallback_budget import (
     PDFConversionBudgetExceeded, PDFProviderBillingLimit, PDFProviderTimeout,
 )
+from stixify.worker.report_completion import schedule_hosted_stage
 from stixify.worker.upload_lock import upload_lock
 
 
@@ -141,12 +142,13 @@ def _track_extraction_usage(job):
             job.extra["extraction_provider_usage"] = list(previous.values())
 
 
-def _set_import_stage(job, stage):
+def _set_import_stage(job, file, stage):
     if job.type != models.JobType.IMPORT_FILE:
         return
     extra = {**(job.extra or {}), "report_stage": stage}
     if Job.objects.filter(pk=job.pk, state=models.JobState.PROCESSING).update(extra=extra):
         job.extra = extra
+        transaction.on_commit(lambda: schedule_hosted_stage(job.pk, file, stage), robust=True)
 
 
 def _process_file(processor, job, file):
@@ -182,7 +184,7 @@ def _process_file(processor, job, file):
                 )
                 markdown, extraction = reprocess_checkpoint.load_checkpoint(file, job, fingerprint)
         if markdown is None:
-            _set_import_stage(job, "converting")
+            _set_import_stage(job, file, "converting")
             with _time_stage(job.id, file.id, "file2txt"):
                 if local_pdf_enabled:
                     from stixify.worker.local_pdf import convert_opted_in_pdf
@@ -207,7 +209,7 @@ def _process_file(processor, job, file):
         else:
             processor.output_md = markdown
         if extraction is None:
-            _set_import_stage(job, "extracting")
+            _set_import_stage(job, file, "extracting")
             with _time_stage(job.id, file.id, "txt2stix"), _track_extraction_usage(job):
                 processor.txt2stix()
         else:
@@ -218,7 +220,7 @@ def _process_file(processor, job, file):
                 file, job, fingerprint, processor.output_md, processor.txt2stix_data
             )
 
-    _set_import_stage(job, "publishing")
+    _set_import_stage(job, file, "publishing")
     with _time_stage(job.id, file.id, "write_bundle"):
         processor.write_bundle(processor.bundler)
     return fingerprint

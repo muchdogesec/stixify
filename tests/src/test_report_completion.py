@@ -188,3 +188,51 @@ def test_notice_waits_for_all_graph_rows_in_a_delayed_search_view(
             db.delete_view(name)
             db.delete_collection(edges.name)
             db.delete_collection(vertices.name)
+
+
+def test_stage_sender_is_scoped_and_uses_short_lived_notices(configured_notice, settings, monkeypatch):
+    from types import SimpleNamespace
+
+    team = str(uuid4())
+    job = uuid4()
+    file = SimpleNamespace(identity_id=f"identity--{team}", tlp_level="red", labels=["stage-pilot"])
+    send = Mock()
+    monkeypatch.setattr(report_completion.notify_hosted_stage, "apply_async", send)
+
+    report_completion.schedule_hosted_stage(job, file, "extracting")
+    settings.CORE_REPORT_STAGE_NOTICE_TEAM = team
+    settings.CORE_REPORT_STAGE_NOTICE_LABEL = "wrong-label"
+    report_completion.schedule_hosted_stage(job, file, "extracting")
+    settings.CORE_REPORT_STAGE_NOTICE_LABEL = "stage-pilot"
+    file.tlp_level = "clear"
+    report_completion.schedule_hosted_stage(job, file, "extracting")
+    send.assert_not_called()
+
+    file.tlp_level = "red"
+    report_completion.schedule_hosted_stage(job, file, "extracting")
+    send.assert_called_once()
+    assert send.call_args.args == ((str(job), "extracting"),)
+    assert send.call_args.kwargs["expires"] == 10
+    assert send.call_args.kwargs["retry"] is False
+    send.side_effect = OperationalError
+    report_completion.schedule_hosted_stage(job, file, "publishing")
+
+
+def test_stage_delivery_uses_existing_auth_and_skips_graph_query(configured_notice, monkeypatch):
+    job = uuid4()
+    post = Mock(return_value=Mock(status_code=204))
+    graph_lookup = Mock()
+    monkeypatch.setattr(report_completion.requests, "post", post)
+    monkeypatch.setattr(report_completion, "report_graph_is_visible", graph_lookup)
+
+    report_completion.notify_hosted_stage(job, "other")
+    report_completion.notify_hosted_stage(job, "extracting")
+    post.assert_called_once_with(
+        f"http://backend:8000/_internal/report-jobs/{job}/stage/extracting/",
+        headers={"Authorization": "Bearer example-token"},
+        timeout=(0.5, 1.5),
+        allow_redirects=False,
+    )
+    graph_lookup.assert_not_called()
+    post.side_effect = ReadTimeout
+    report_completion.notify_hosted_stage(job, "publishing")

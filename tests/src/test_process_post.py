@@ -1052,7 +1052,7 @@ def test_import_reports_durable_stages_without_overwriting_terminal_state(stixif
     assert_stage("publishing")
 
     models.Job.objects.filter(pk=job.pk).update(state=models.JobState.CANCELED)
-    _set_import_stage(job, "extracting")
+    _set_import_stage(job, job.file, "extracting")
     job.refresh_from_db()
     assert job.state == models.JobState.CANCELED
     assert job.extra["report_stage"] == "publishing"
