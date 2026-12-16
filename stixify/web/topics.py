@@ -128,9 +128,15 @@ class TopicView(
             help_text="Case-insensitive partial match search on topic label.",
         )
         file_id = filters.UUIDFilter(
-            field_name="members__file__id",
-            help_text="Filter topics that contain a file with the specified file_id.",
+            method="filter_public_file",
+            help_text="Filter topics that contain the specified publicly visible file.",
         )
+
+        def filter_public_file(self, queryset, name, value):
+            return queryset.filter(
+                members__file__id=value,
+                members__file__tlp_level__in=(models.TLP_Levels.CLEAR, models.TLP_Levels.GREEN),
+            )
 
     def get_queryset(self):
         return (
