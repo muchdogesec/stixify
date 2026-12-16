@@ -294,6 +294,24 @@ def test_build_clusters_action(client, celery_eager):
 
 
 @pytest.mark.django_db
+def test_topic_file_filter_cannot_match_a_private_member(client, posts_with_clusters):
+    first, second, data = posts_with_clusters
+    File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.AMBER)
+    cluster = data["cluster2"]
+    # The published count still matches, even if a restricted member is
+    # attached to a cluster that already has one valid public member.
+    cluster.members.add(data["emb1"])
+
+    public_response = client.get("/api/v1/topics/", {"file_id": second.pk})
+    assert public_response.status_code == 200
+    assert public_response.data["total_results_count"] == 1
+
+    private_response = client.get("/api/v1/topics/", {"file_id": first.pk})
+    assert private_response.status_code == 200
+    assert private_response.data["total_results_count"] == 0
+
+
+@pytest.mark.django_db
 def test_topics_revoke_when_an_input_loses_public_visibility(client, posts_with_clusters):
     first, second, data = posts_with_clusters
     url = f"/api/v1/topics/{data['cluster1'].pk}/"
