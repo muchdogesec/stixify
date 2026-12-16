@@ -15,7 +15,9 @@ from django.db.models import Exists, Q
 
 from stixify.web.models import TLP_Levels
 
-from .candidates import candidate_scores, exclude_conflicting_editions, select_candidates
+from .candidates import (
+    candidate_scores, exclude_conflicting_editions, phrase_vectors, rank_by_shared_phrases, select_candidates,
+)
 from .evaluation import (
     completed_original_import, public_input_eligibility, reviewed_shortlist_ranks, score_reviewed_pairs,
 )
@@ -149,11 +151,14 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
         result["input_eligibility"] = public_input_eligibility(ids)
         evidence = {}
         titles = {}
-        for pk, digest, sources, title in public_embeddings().filter(pk__in=ids).values_list(
-            "pk", "file__original_sha256", "file__sources", "file__name",
+        public_text = {}
+        for pk, digest, sources, title, summary in public_embeddings().filter(pk__in=ids).values_list(
+            "pk", "file__original_sha256", "file__sources", "file__name", "file__summary",
         ):
             evidence[pk] = (digest, sources)
             titles[pk] = title
+            public_text[pk] = f"{title or ''} {(summary or '')[:1200]}"
+        phrase_evidence = phrase_vectors(public_text)
         result["alternative_fits"] = []
         for size, samples, selection in ((4, 2, "eom"), (2, 2, "eom"), (2, 2, "leaf")):
             _, candidate_groups = _fit_topic_groups(
@@ -170,6 +175,8 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
             support_first = dict(list(ranked_by_support.items())[:limit])
             edition_guarded = exclude_conflicting_editions(ranked_by_support, titles)
             edition_shortlist = dict(list(edition_guarded.items())[:limit])
+            phrase_ranked = rank_by_shared_phrases(edition_guarded, phrase_evidence, evidence)
+            phrase_shortlist = dict(list(phrase_ranked.items())[:limit])
             result["alternative_fits"].append({
                 "min_cluster_size": size,
                 "min_samples": samples,
@@ -180,10 +187,12 @@ def preview_topic_clusters(min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE
                 "support_first_within_label_budget": _summarize_topic_groups(ids, support_first, reviewed_pairs),
                 "conflicting_edition_groups": len(ranked_by_support) - len(edition_guarded),
                 "edition_guarded_within_label_budget": _summarize_topic_groups(ids, edition_shortlist, reviewed_pairs),
+                "phrase_ranked_within_label_budget": _summarize_topic_groups(ids, phrase_shortlist, reviewed_pairs),
                 "reviewed_pair_call_positions": {
                     "coherence_first": reviewed_shortlist_ranks(reviewed_pairs, ranked),
                     "support_first": reviewed_shortlist_ranks(reviewed_pairs, ranked_by_support),
                     "edition_guarded": reviewed_shortlist_ranks(reviewed_pairs, edition_guarded),
+                    "phrase_ranked": reviewed_shortlist_ranks(reviewed_pairs, phrase_ranked),
                 },
             })
     return result
