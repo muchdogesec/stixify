@@ -31,3 +31,19 @@ class Cluster(models.Model):
 
     def __str__(self):
         return f"Cluster {self.pk}: {self.label or '<unlabeled>'}"
+
+
+def published_topics():
+    from stixify.web.models import TLP_Levels
+
+    return (
+        Cluster.objects.annotate(
+            files_count=models.Count(
+                "members__file",
+                filter=models.Q(members__file__tlp_level__in=(TLP_Levels.CLEAR, TLP_Levels.GREEN)),
+                distinct=True,
+            ),
+        )
+        .filter(public_member_count__gt=0, public_member_count=models.F("files_count"))
+        .exclude(label="")
+    )
