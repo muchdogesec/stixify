@@ -289,3 +289,20 @@ def test_interleaved_ranking_uses_both_signals_without_spending_twice_on_a_candi
     assert list(combined) == [1, 2, 5, 3, 4]
     assert list(combined)[:3] == [1, 2, 5]
     assert combined == candidates
+
+
+def test_topic_labeler_uses_configured_model(settings, monkeypatch):
+    from unittest.mock import Mock
+    from stixify.classifier import tasks
+
+    settings.CLASSIFIER_LABEL_MODEL = "topic-test-model"
+    client = Mock()
+    create = client.chat.completions.create
+    create.return_value.choices = [Mock(message=Mock(content="Example topic\nExample description."))]
+    monkeypatch.setattr(tasks, "_openai_client", lambda: client)
+
+    assert tasks._label_cluster(["Example excerpt"]) == {
+        "label": "Example topic",
+        "description": "Example description.",
+    }
+    assert create.call_args.kwargs["model"] == "topic-test-model"

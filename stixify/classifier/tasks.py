@@ -521,7 +521,7 @@ def _label_cluster(sample_texts: List[str]) -> dict:
     )
     prompt += "\n".join([f"- {t[:2048]}" for t in sample_texts])
     resp = client.chat.completions.create(
-        model="gpt-5-mini",
+        model=settings.CLASSIFIER_LABEL_MODEL,
         messages=[{"role": "user", "content": prompt}],
     )
     text = resp.choices[
