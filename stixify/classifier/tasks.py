@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 from collections import Counter, defaultdict
 from tempfile import NamedTemporaryFile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -183,7 +184,7 @@ def _topic_label_samples(groups):
 
 def _topic_review_checkpoint(ids, groups, samples, min_cluster_size, reviewed_selection=None):
     payload = {
-        "version": 2,
+        "version": 3,
         "label_model": settings.CLASSIFIER_LABEL_MODEL,
         "label_instructions": TOPIC_LABEL_INSTRUCTIONS,
         "embedding_ids": sorted(map(str, ids)),
@@ -524,7 +525,23 @@ def _run_incremental_clustering(model_path: str, saved: dict, workers: int, shou
 
 
 def _label_cluster(sample_texts: List[str]) -> dict:
-    """Call OpenAI to create a short label and 1-line description for a cluster."""
+    """Name a cluster from its bounded sample of public report evidence."""
+    # Embedding text starts with the report title when available. Only use
+    # explicit leading numbered names here, since an APT mention in the body
+    # or later in a title does not establish the primary actor.
+    subjects = set()
+    for excerpt in sample_texts:
+        title = excerpt.partition(" | ")[0]
+        match = re.match(r"APT[- ]?([0-9]{1,3})(?![0-9A-Za-z])", title, re.IGNORECASE)
+        if match:
+            subjects.add(int(match[1]))
+    if len(subjects) > 1:
+        names = ", ".join(f"APT{number}" for number in sorted(subjects)[:5])
+        return {
+            "label": "Mixed actor reports",
+            "description": f"Report titles identify different actor subjects ({names}).",
+        }
+
     client = _openai_client()
     response = client.chat.completions.create(
         model=settings.CLASSIFIER_LABEL_MODEL,
