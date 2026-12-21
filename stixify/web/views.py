@@ -1,3 +1,4 @@
+from collections import defaultdict
 from functools import reduce
 import io
 import logging
@@ -58,6 +59,8 @@ from .serializers import (
     AttackNavigatorDomainSerializer,
     AttackNavigatorSerializer,
     BaseJobSerializer,
+    ExactFileGroupSerializer,
+    ExactFileGroupsSerializer,
     ExactFileMatchSerializer,
     FileSerializer,
     FilePatchSerializer,
@@ -532,6 +535,38 @@ class FileView(
             filename="summary.md",
         )
     
+    @staticmethod
+    def _public_completed_exact_match_files():
+        completed_imports = Job.objects.filter(
+            file_id=OuterRef("pk"), type=JobType.IMPORT_FILE, state=JobState.COMPLETED,
+        )
+        return File.objects.filter(
+            tlp_level__in=(TLP_Levels.CLEAR, TLP_Levels.GREEN),
+            original_sha256__isnull=False,
+        ).exclude(original_sha256="").filter(Exists(completed_imports))
+
+    @extend_schema(
+        summary="Group submitted public files by exact original bytes",
+        description="Only completed TLP:CLEAR or TLP:GREEN files among the submitted IDs can appear in groups.",
+        request=ExactFileGroupSerializer,
+        responses={200: ExactFileGroupsSerializer, 400: DEFAULT_400_ERROR},
+        filters=False,
+    )
+    @decorators.action(methods=["POST"], detail=False, pagination_class=None, parser_classes=[parsers.JSONParser])
+    def exact_match_groups(self, request):
+        serializer = ExactFileGroupSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        matches = self._public_completed_exact_match_files().filter(
+            pk__in=serializer.validated_data["file_ids"],
+        ).values_list("original_sha256", "pk").order_by("pk")
+        by_digest = defaultdict(list)
+        for digest, file_id in matches:
+            by_digest[digest].append(file_id)
+        groups = [{"file_ids": file_ids} for file_ids in by_digest.values() if len(file_ids) > 1]
+        response = Response(ExactFileGroupsSerializer({"groups": groups}).data)
+        response["Cache-Control"] = "private, no-store"
+        return response
+
     @extend_schema(
         summary="Get exact original-file matches",
         description=(
@@ -548,14 +583,13 @@ class FileView(
         if not report.original_sha256 or report.tlp_level not in public_levels:
             return Response([])
 
-        completed_imports = Job.objects.filter(type=JobType.IMPORT_FILE, state=JobState.COMPLETED)
-        if not completed_imports.filter(file_id=report.pk).exists():
+        eligible_files = self._public_completed_exact_match_files()
+        if not eligible_files.filter(pk=report.pk).exists():
             return Response([])
 
         matches = (
-            File.objects.filter(original_sha256=report.original_sha256, tlp_level__in=public_levels)
+            eligible_files.filter(original_sha256=report.original_sha256)
             .exclude(identity_id=report.identity_id)
-            .filter(Exists(completed_imports.filter(file_id=OuterRef("pk"))))
             .only("id")
             .order_by("-created", "pk")[:20]
         )
