@@ -64,7 +64,9 @@ def test_topic_build_command_passes_reviewed_pairs_to_preview(tmp_path):
     output = io.StringIO()
     with patch("stixify.classifier.tasks.preview_topic_clusters", return_value={"reviewed": True}) as preview:
         call_command("build_clusters", preview=True, evaluation_file=manifest, stdout=output)
-    preview.assert_called_once_with(reviewed_pairs=[(first, second, "same_incident")], reviewed_selection=None)
+    preview.assert_called_once_with(
+        reviewed_pairs=[(first, second, "same_incident")], reviewed_selection=None, reviewed_exclusions=[],
+    )
     assert json.loads(output.getvalue()) == {"reviewed": True}
 
 

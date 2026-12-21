@@ -697,3 +697,55 @@ def test_membership_changes_omit_a_withdrawn_topic_and_unlabelled_topics(posts_w
         "overlaps": [{"candidate_number": 1, "reports": 1}],
     }]
     assert result["merge_candidate_numbers"] == []
+
+
+@pytest.mark.django_db
+def test_reviewed_report_exclusions_match_preview_and_publication(settings, tmp_path, posts_with_clusters, more_files):
+    import json
+    from io import StringIO
+    from django.core.management import call_command
+    from stixify.classifier.tasks import preview_topic_clusters, run_clustering
+
+    first, second, _ = posts_with_clusters
+    outlier = more_files[2]
+    outlier_embedding = DocumentEmbedding.objects.create(
+        id=outlier.pk, text="APT43 report | unrelated evidence", embedding=VEC1,
+    )
+    File.objects.filter(pk=outlier.pk).update(embedding=outlier_embedding, tlp_level=ob_models.TLP_Levels.GREEN)
+    ob_models.Job.objects.create(file=outlier, state=ob_models.JobState.COMPLETED)
+    included = [uuid.UUID(str(report.pk)) for report in (first, second)]
+    excluded = uuid.UUID(str(outlier.pk))
+    settings.CLASSIFIER_MODEL_PATH = str(tmp_path / "topic-model")
+    settings.CLASSIFIER_MAX_LABEL_CALLS = 1
+
+    with (
+        patch("stixify.classifier.tasks._fit_reviewed_shortlist", return_value=(object(), {7: [*included, excluded]})),
+        patch("stixify.classifier.tasks._label_cluster", return_value={"label": "Reviewed topic"}) as label,
+    ):
+        baseline = preview_topic_clusters(reviewed_selection="eom")
+        output = StringIO()
+        call_command(
+            "build_clusters", "--preview", "--reviewed-selection", "eom",
+            "--exclude-reviewed-report", str(excluded), stdout=output,
+        )
+        corrected = json.loads(output.getvalue())
+        assert corrected["reviewed_excluded_report_ids"] == [str(excluded)]
+        assert corrected["candidate_report_ids"] == [sorted(map(str, included))]
+        assert corrected["review_checkpoint"] != baseline["review_checkpoint"]
+        with pytest.raises(ValueError, match="current public candidate"):
+            preview_topic_clusters(reviewed_selection="eom", reviewed_exclusions=[uuid.uuid4()])
+        with pytest.raises(ValueError, match="unique"):
+            preview_topic_clusters(reviewed_selection="eom", reviewed_exclusions=[excluded, excluded])
+        with pytest.raises(ValueError, match="at least two members"):
+            preview_topic_clusters(reviewed_selection="eom", reviewed_exclusions=[included[0], excluded])
+        with pytest.raises(RuntimeError, match="candidates changed after review"):
+            run_clustering(force=True, workers=1, reviewed_selection="eom", review_checkpoint=corrected["review_checkpoint"])
+        label.assert_not_called()
+
+        run_clustering(
+            force=True, workers=1, reviewed_selection="eom",
+            review_checkpoint=corrected["review_checkpoint"], reviewed_exclusions=[excluded],
+        )
+        published = Cluster.objects.get()
+        assert set(published.members.values_list("pk", flat=True)) == set(included)
+        assert "APT43 report | unrelated evidence" not in label.call_args.args[0]

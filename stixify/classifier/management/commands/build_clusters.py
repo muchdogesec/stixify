@@ -1,4 +1,5 @@
 from pathlib import Path
+from uuid import UUID
 import re
 
 from django.core.management.base import BaseCommand, CommandError
@@ -39,6 +40,10 @@ class Command(BaseCommand):
             help="Preview or rebuild the cap-limited interleaved two-report shortlist.",
         )
         parser.add_argument(
+            "--exclude-reviewed-report", action="append", type=UUID, default=[],
+            help="Omit a reviewed public report UUID from the selected candidate. Repeat as needed.",
+        )
+        parser.add_argument(
             "--review-checkpoint",
             help="Require the full rebuild to match this public preview digest.",
         )
@@ -56,6 +61,9 @@ class Command(BaseCommand):
         ):
             raise CommandError("--review-checkpoint requires a preview digest and --force")
         reviewed_selection = options["reviewed_selection"]
+        reviewed_exclusions = options["exclude_reviewed_report"]
+        if reviewed_exclusions and (not reviewed_selection or options["review_evidence"]):
+            raise CommandError("--exclude-reviewed-report requires --reviewed-selection and candidate output")
         if reviewed_selection and not options["preview"] and not review_checkpoint:
             raise CommandError("--reviewed-selection requires --review-checkpoint when publishing")
         evaluation_file = options["evaluation_file"]
@@ -78,6 +86,7 @@ class Command(BaseCommand):
             else:
                 result = tasks.preview_topic_clusters(
                     reviewed_pairs=reviewed_pairs, reviewed_selection=reviewed_selection,
+                    reviewed_exclusions=reviewed_exclusions,
                 )
             self.stdout.write(json.dumps(result))
             return
@@ -91,5 +100,6 @@ class Command(BaseCommand):
             workers=workers,
             review_checkpoint=review_checkpoint,
             reviewed_selection=reviewed_selection,
+            reviewed_exclusions=reviewed_exclusions,
         )
         self.stdout.write(self.style.SUCCESS("Done."))

@@ -96,6 +96,7 @@ def run_clustering(
     should_cancel=None,
     review_checkpoint=None,
     reviewed_selection=None,
+    reviewed_exclusions=(),
 ):
     """Cluster public report embeddings, create clusters, and label them.
 
@@ -108,6 +109,9 @@ def run_clustering(
     Cluster objects without touching existing labels or IDs.
     """
     model_path = settings.CLASSIFIER_MODEL_PATH + ".public-v1"
+
+    if reviewed_exclusions and not reviewed_selection:
+        raise ValueError("Report exclusions require a reviewed topic selection.")
 
     if (settings.REQUIRE_TOPIC_REVIEW_CHECKPOINT or reviewed_selection) and (
         not force or not review_checkpoint
@@ -124,7 +128,10 @@ def run_clustering(
         raise ClusteringCancelled("clustering cancelled before start")
 
     if saved is None:
-        _run_full_clustering(model_path, min_cluster_size, workers, should_cancel, review_checkpoint, reviewed_selection)
+        _run_full_clustering(
+            model_path, min_cluster_size, workers, should_cancel, review_checkpoint, reviewed_selection,
+            reviewed_exclusions,
+        )
     else:
         _run_incremental_clustering(model_path, saved, workers, should_cancel)
 
@@ -182,7 +189,9 @@ def _topic_label_samples(groups):
     }
 
 
-def _topic_review_checkpoint(ids, groups, samples, min_cluster_size, reviewed_selection=None):
+def _topic_review_checkpoint(
+    ids, groups, samples, min_cluster_size, reviewed_selection=None, reviewed_exclusions=(),
+):
     payload = {
         "version": 3,
         "label_model": settings.CLASSIFIER_LABEL_MODEL,
@@ -195,6 +204,8 @@ def _topic_review_checkpoint(ids, groups, samples, min_cluster_size, reviewed_se
         "reviewed_selection": reviewed_selection,
         "label_call_limit": settings.CLASSIFIER_MAX_LABEL_CALLS,
     }
+    if reviewed_exclusions:
+        payload["reviewed_exclusions"] = sorted(map(str, reviewed_exclusions))
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -273,20 +284,43 @@ def _public_membership_changes(groups):
     }
 
 
+def _exclude_reviewed_reports(groups, report_ids, min_group_size):
+    if not report_ids:
+        return groups
+    if len(set(report_ids)) != len(report_ids):
+        raise ValueError("Reviewed report exclusions must be unique.")
+    member_ids = {member for members in groups.values() for member in members}
+    excluded = set(public_embeddings().filter(
+        pk__in=member_ids, file__pk__in=report_ids,
+    ).values_list("pk", flat=True))
+    if len(excluded) != len(report_ids):
+        raise ValueError("Every excluded report must belong to a current public candidate.")
+    remaining = {group: [member for member in members if member not in excluded] for group, members in groups.items()}
+    if any(len(members) < min_group_size for members in remaining.values()):
+        raise ValueError("Reviewed report exclusions must leave at least two members in each topic.")
+    return remaining
+
+
 def preview_topic_clusters(
     min_cluster_size=settings.CLASSIFIER_MIN_CLUSTER_SIZE, reviewed_pairs=None, reviewed_selection=None,
+    reviewed_exclusions=(),
 ):
+    if reviewed_exclusions and not reviewed_selection:
+        raise ValueError("Report exclusions require a reviewed topic selection.")
     ids, vectors = _public_topic_inputs()
     if reviewed_selection:
         min_cluster_size = 2
         _, groups = _fit_reviewed_shortlist(ids, vectors, reviewed_selection, prediction_data=False)
+        groups = _exclude_reviewed_reports(groups, reviewed_exclusions, min_cluster_size)
     else:
         _, groups = _fit_topic_groups(ids, vectors, min_cluster_size, prediction_data=False)
     result = _summarize_topic_groups(ids, groups, reviewed_pairs)
     samples = _topic_label_samples(groups)
     result["review_checkpoint"] = _topic_review_checkpoint(
-        ids, groups, samples, min_cluster_size, reviewed_selection,
+        ids, groups, samples, min_cluster_size, reviewed_selection, reviewed_exclusions,
     )
+    if reviewed_exclusions:
+        result["reviewed_excluded_report_ids"] = sorted(map(str, reviewed_exclusions))
     if reviewed_selection:
         result["reviewed_selection"] = reviewed_selection
         mixed_actor_candidates = []
@@ -350,7 +384,8 @@ def preview_topic_clusters(
 
 
 def _run_full_clustering(
-    model_path: str, min_cluster_size: int, workers: int, should_cancel=None, review_checkpoint=None, reviewed_selection=None,
+    model_path: str, min_cluster_size: int, workers: int, should_cancel=None,
+    review_checkpoint=None, reviewed_selection=None, reviewed_exclusions=(),
 ):
     """Fit HDBSCAN on public embeddings, persist model, recreate clusters."""
     if reviewed_selection:
@@ -361,6 +396,9 @@ def _run_full_clustering(
         )
         if not label_to_members:
             raise RuntimeError("The reviewed ranking has no publishable candidates.")
+        label_to_members = _exclude_reviewed_reports(
+            label_to_members, reviewed_exclusions, min_cluster_size,
+        )
     else:
         clusterer, ids, label_to_members = _fit_public_topics(min_cluster_size, should_cancel)
     if clusterer is None:
@@ -372,7 +410,7 @@ def _run_full_clustering(
 
     samples = _topic_label_samples(label_to_members)
     if review_checkpoint and review_checkpoint != _topic_review_checkpoint(
-        ids, label_to_members, samples, min_cluster_size, reviewed_selection,
+        ids, label_to_members, samples, min_cluster_size, reviewed_selection, reviewed_exclusions,
     ):
         raise RuntimeError("Public topic candidates changed after review. Run the preview again.")
     labels = _label_samples(samples, workers, should_cancel)
@@ -386,7 +424,7 @@ def _run_full_clustering(
             raise RuntimeError("Public topic inputs changed during labeling. Run the build again.")
         if review_checkpoint and review_checkpoint != _topic_review_checkpoint(
             public_embeddings().values_list("pk", flat=True), label_to_members,
-            _topic_label_samples(label_to_members), min_cluster_size, reviewed_selection,
+            _topic_label_samples(label_to_members), min_cluster_size, reviewed_selection, reviewed_exclusions,
         ):
             raise RuntimeError("Public topic inputs changed during labeling. Run the preview again.")
         old_cluster_ids = list(Cluster.objects.values_list("pk", flat=True))
