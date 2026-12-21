@@ -283,11 +283,18 @@ def preview_topic_clusters(
     else:
         _, groups = _fit_topic_groups(ids, vectors, min_cluster_size, prediction_data=False)
     result = _summarize_topic_groups(ids, groups, reviewed_pairs)
+    samples = _topic_label_samples(groups)
     result["review_checkpoint"] = _topic_review_checkpoint(
-        ids, groups, _topic_label_samples(groups), min_cluster_size, reviewed_selection,
+        ids, groups, samples, min_cluster_size, reviewed_selection,
     )
     if reviewed_selection:
         result["reviewed_selection"] = reviewed_selection
+        mixed_actor_candidates = []
+        for number, group in enumerate(groups, start=1):
+            subjects = _numbered_apt_title_subjects(samples[group])
+            if len(subjects) > 1:
+                mixed_actor_candidates.append({"candidate_number": number, "actor_names": subjects})
+        result["mixed_actor_candidates"] = mixed_actor_candidates
         member_ids = {member for members in groups.values() for member in members}
         report_ids = dict(public_embeddings().filter(pk__in=member_ids).values_list("pk", "file__pk"))
         if len(report_ids) != len(member_ids):
@@ -524,8 +531,7 @@ def _run_incremental_clustering(model_path: str, saved: dict, workers: int, shou
     print(f"Incremental clustering complete: updated {len(label_to_new_members)} clusters")
 
 
-def _label_cluster(sample_texts: List[str]) -> dict:
-    """Name a cluster from its bounded sample of public report evidence."""
+def _numbered_apt_title_subjects(sample_texts):
     # Embedding text starts with the report title when available. Only use
     # explicit leading numbered names here, since an APT mention in the body
     # or later in a title does not establish the primary actor.
@@ -535,8 +541,14 @@ def _label_cluster(sample_texts: List[str]) -> dict:
         match = re.match(r"APT[- ]?([0-9]{1,3})(?![0-9A-Za-z])", title, re.IGNORECASE)
         if match:
             subjects.add(int(match[1]))
+    return [f"APT{number}" for number in sorted(subjects)]
+
+
+def _label_cluster(sample_texts: List[str]) -> dict:
+    """Name a cluster from its bounded sample of public report evidence."""
+    subjects = _numbered_apt_title_subjects(sample_texts)
     if len(subjects) > 1:
-        names = ", ".join(f"APT{number}" for number in sorted(subjects)[:5])
+        names = ", ".join(subjects[:5])
         return {
             "label": "Mixed actor reports",
             "description": f"Report titles identify different actor subjects ({names}).",

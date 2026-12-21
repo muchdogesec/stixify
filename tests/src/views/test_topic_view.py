@@ -542,6 +542,8 @@ def test_ranked_publication_and_withdrawal(client, settings, tmp_path, posts_wit
     settings.CLASSIFIER_MAX_LABEL_CALLS = 1
     first, second, data = posts_with_clusters
     ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
+    DocumentEmbedding.objects.filter(pk=ids[0]).update(text="APT41 report | First public subject")
+    DocumentEmbedding.objects.filter(pk=ids[1]).update(text="APT43 report | Second public subject")
     File.objects.filter(pk=first.pk).update(
         original_sha256="a" * 64, sources=["https://source-one.example/report"],
     )
@@ -571,6 +573,9 @@ def test_ranked_publication_and_withdrawal(client, settings, tmp_path, posts_wit
         preview = preview_topic_clusters(reviewed_selection="eom")
         assert preview["candidate_report_ids"] == [sorted(map(str, ids))]
         assert preview["provider_calls_required"] == 1
+        assert preview["mixed_actor_candidates"] == [
+            {"candidate_number": 1, "actor_names": ["APT41", "APT43"]},
+        ]
         label.assert_not_called()
         with pytest.raises(RuntimeError, match="candidates changed after review"):
             run_clustering(force=True, workers=1, reviewed_selection="leaf",
