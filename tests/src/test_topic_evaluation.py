@@ -306,3 +306,22 @@ def test_topic_labeler_uses_configured_model(settings, monkeypatch):
         "description": "Example description.",
     }
     assert create.call_args.kwargs["model"] == "topic-test-model"
+    assert create.call_args.kwargs["messages"] == [
+        {"role": "system", "content": tasks.TOPIC_LABEL_INSTRUCTIONS},
+        {"role": "user", "content": '["Example excerpt"]'},
+    ]
+
+
+def test_topic_label_checkpoint_changes_with_label_instructions_and_model(settings, monkeypatch):
+    from stixify.classifier import tasks
+
+    def checkpoint():
+        return tasks._topic_review_checkpoint([1], {2: [1]}, {2: ["Report evidence"]}, 2)
+
+    settings.CLASSIFIER_LABEL_MODEL = "initial-model"
+    original = checkpoint()
+    settings.CLASSIFIER_LABEL_MODEL = "updated-model"
+    updated_model = checkpoint()
+    assert updated_model != original
+    monkeypatch.setattr(tasks, "TOPIC_LABEL_INSTRUCTIONS", "Updated instructions")
+    assert checkpoint() != updated_model
