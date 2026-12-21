@@ -152,6 +152,30 @@ def test_list_topics_label_filter(
 
 
 @pytest.mark.django_db
+def test_topic_membership_index_uses_current_public_topics(client, posts_with_clusters, api_schema):
+    file1, file2, _ = posts_with_clusters
+    route = "/api/v1/topics/memberships/"
+    first_page = client.get(route, query_params={"page_size": 1})
+    assert first_page.status_code == 200
+    assert first_page.data["total_results_count"] == 2
+    assert first_page["Cache-Control"] == "private, no-store"
+    topic = first_page.data["topics"][0]
+    assert topic["id"] == str(CLUSTER_1_ID)
+    assert set(topic["member_ids"]) == {str(file1.pk), str(file2.pk)}
+    api_schema[route]["GET"].validate_response(Transport.get_st_response(first_page))
+
+    file1.tlp_level = ob_models.TLP_Levels.RED
+    file1.save(update_fields=["tlp_level"])
+
+    after_withdrawal = client.get(route)
+    assert after_withdrawal.status_code == 200
+    assert after_withdrawal.data["total_results_count"] == 1
+    topic = after_withdrawal.data["topics"][0]
+    assert topic["id"] == str(CLUSTER_2_ID)
+    assert topic["member_ids"] == [str(file2.pk)]
+
+
+@pytest.mark.django_db
 def test_list_topics_uses_topic_serializer(client, posts_with_clusters, api_schema):
     resp = client.get("/api/v1/topics/")
     assert resp.status_code == 200

@@ -2,6 +2,8 @@ import textwrap
 import uuid
 
 from django.conf import settings
+from django.contrib.postgres.aggregates import ArrayAgg
+from django.db.models import Q
 from django_filters.rest_framework import FilterSet, filters
 from drf_spectacular.utils import extend_schema, extend_schema_field, extend_schema_view
 from rest_framework import decorators, mixins, status, viewsets, serializers
@@ -26,6 +28,10 @@ class TopicBaseSerializer(serializers.ModelSerializer):
 
 class TopicSerializer(TopicBaseSerializer):
     files_count = serializers.IntegerField(read_only=True, required=False)
+
+
+class TopicMembershipSerializer(TopicBaseSerializer):
+    member_ids = serializers.ListField(child=serializers.UUIDField(), read_only=True)
 
 
 class TopicPostSerializer(serializers.ModelSerializer):
@@ -149,6 +155,27 @@ class TopicView(
         if self.action == "retrieve":
             return TopicDetailSerializer
         return TopicSerializer
+
+
+    @extend_schema(
+        summary="List published topic memberships",
+        description="Provide report IDs for hosted visibility checks before counting or ranking topics.",
+        responses={200: TopicMembershipSerializer(many=True)},
+    )
+    @decorators.action(methods=["GET"], detail=False, url_path="memberships")
+    def memberships(self, request, *args, **kwargs):
+        topics = self.get_queryset().annotate(
+            member_ids=ArrayAgg(
+                "members__file",
+                filter=Q(members__file__tlp_level__in=(models.TLP_Levels.CLEAR, models.TLP_Levels.GREEN)),
+                distinct=True,
+            ),
+        ).order_by("pk")
+        page = self.paginate_queryset(topics)
+        serializer = TopicMembershipSerializer(page, many=True, context=self.get_serializer_context())
+        response = self.get_paginated_response(serializer.data)
+        response["Cache-Control"] = "private, no-store"
+        return response
 
 
     @decorators.action(methods=["PATCH"], detail=False, url_path="build_clusters")
