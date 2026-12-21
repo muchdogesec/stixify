@@ -306,3 +306,57 @@ def test_topic_labeler_uses_configured_model(settings, monkeypatch):
         "description": "Example description.",
     }
     assert create.call_args.kwargs["model"] == "topic-test-model"
+    assert create.call_args.kwargs["messages"] == [
+        {"role": "system", "content": tasks.TOPIC_LABEL_INSTRUCTIONS},
+        {"role": "user", "content": '["Example excerpt"]'},
+    ]
+
+
+def test_topic_label_checkpoint_changes_with_label_instructions_and_model(settings, monkeypatch):
+    from stixify.classifier import tasks
+
+    def checkpoint():
+        return tasks._topic_review_checkpoint([1], {2: [1]}, {2: ["Report evidence"]}, 2)
+
+    settings.CLASSIFIER_LABEL_MODEL = "initial-model"
+    original = checkpoint()
+    settings.CLASSIFIER_LABEL_MODEL = "updated-model"
+    updated_model = checkpoint()
+    assert updated_model != original
+    monkeypatch.setattr(tasks, "TOPIC_LABEL_INSTRUCTIONS", "Updated instructions")
+    assert checkpoint() != updated_model
+
+
+def test_mixed_explicit_apt_subjects_cannot_get_a_single_actor_label(monkeypatch):
+    from unittest.mock import Mock
+    from stixify.classifier import tasks
+
+    provider = Mock()
+    monkeypatch.setattr(tasks, "_openai_client", provider)
+    assert tasks._label_cluster([
+        "APT41__2019__blog_APT41.pdf | Espionage and cybercrime.",
+        "APT41: A Dual Espionage and Cyber Crime Operation | Actor profile.",
+        "APT40: Examining a China-Nexus Espionage Actor | Actor profile.",
+        "APT43 Report.pdf | Actor profile.",
+    ]) == {
+        "label": "Mixed actor reports",
+        "description": "Report titles identify different actor subjects (APT40, APT41, APT43).",
+    }
+    provider.assert_not_called()
+
+
+def test_apt_mentions_and_actor_aliases_do_not_override_the_label_model(monkeypatch):
+    from unittest.mock import Mock
+    from stixify.classifier import tasks
+
+    client = Mock()
+    create = client.chat.completions.create
+    create.return_value.choices = [Mock(message=Mock(content="Transparent Tribe\nActor reporting."))]
+    monkeypatch.setattr(tasks, "_openai_client", lambda: client)
+    assert tasks._label_cluster([
+        "APT-36 report | Includes a comparison with APT41.",
+        "APT36__2019__report.pdf | APT43 is mentioned in the background.",
+        "Transparent Tribe campaign | Analysis of APT36.",
+        "APT-C-36 campaign | Vendor-style identifier does not match the numbered APT pattern.",
+    ])["label"] == "Transparent Tribe"
+    create.assert_called_once()
