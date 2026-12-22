@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-from stixify.classifier.models import Cluster, DocumentEmbedding
+from stixify.classifier.models import Cluster, DocumentEmbedding, TopicContinuation
 from stixify.web.models import File
 from stixify.web.topics import TopicDetailSerializer, TopicSerializer, TopicView
 from stixify.web import models as ob_models
@@ -513,10 +513,30 @@ def test_full_topic_rebuild_checks_visibility_again_after_labeling(tmp_path, pos
     assert not model_path.exists()
 
 
+@pytest.mark.parametrize(
+    ("previous", "candidates", "expected"),
+    [
+        ({"old": {1, 2}}, {0: [1, 2]}, {"old": 0}),
+        ({"old": {1, 2}}, {0: [1, 2, 3]}, {"old": 0}),
+        ({"old": {1, 2}}, {0: [1, 2, 3, 4]}, {}),
+        ({"old": {1, 2}}, {0: [1, 2], 1: [2, 3]}, {}),
+        ({"old": {1, 2}}, {0: [1, 3], 1: [2, 4]}, {}),
+        ({"old": {1, 2}, "other": {3, 4}}, {0: [1, 2, 3, 4]}, {}),
+        ({"old": {1, 2, 3}}, {0: [1, 2]}, {}),
+        ({"old": {1, 2}}, {0: [3, 4]}, {}),
+    ],
+)
+def test_topic_continuation_requires_unambiguous_retained_members(previous, candidates, expected):
+    from stixify.classifier.tasks import _public_topic_continuations
+
+    assert _public_topic_continuations(previous, candidates) == expected
+
+
 @pytest.mark.django_db
 def test_full_topic_rebuild_rolls_back_if_replacing_the_model_fails(tmp_path, posts_with_clusters):
     from stixify.classifier.tasks import _run_full_clustering
 
+    Cluster.objects.filter(pk=CLUSTER_2_ID).update(public_member_count=None)
     _, _, data = posts_with_clusters
     ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
     previous = set(Cluster.objects.values_list("pk", flat=True))
@@ -533,6 +553,7 @@ def test_full_topic_rebuild_rolls_back_if_replacing_the_model_fails(tmp_path, po
 
     assert set(Cluster.objects.values_list("pk", flat=True)) == previous
     assert model_path.read_bytes() == b"previous model"
+    assert not TopicContinuation.objects.exists()
 
 
 @pytest.mark.django_db
@@ -541,6 +562,7 @@ def test_full_topic_rebuild_replaces_topics_with_labelled_members(tmp_path, post
 
     from stixify.classifier.tasks import _run_full_clustering, preview_topic_clusters
 
+    Cluster.objects.filter(pk=CLUSTER_2_ID).update(public_member_count=None)
     _, _, data = posts_with_clusters
     ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
     model_path = tmp_path / "model"
@@ -556,6 +578,9 @@ def test_full_topic_rebuild_replaces_topics_with_labelled_members(tmp_path, post
     assert (published.label, published.public_member_count) == ("Verified incident", 2)
     assert set(published.members.values_list("pk", flat=True)) == set(ids)
     assert joblib.load(model_path)["label_to_cluster_id"] == {0: str(published.pk)}
+    assert list(TopicContinuation.objects.values_list("previous_topic_id", "next_topic_id")) == [
+        (CLUSTER_1_ID, published.pk),
+    ]
 
 
 @pytest.mark.django_db
