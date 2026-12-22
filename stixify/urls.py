@@ -20,7 +20,7 @@ from django.urls import path, include
 from rest_framework import routers
 from dogesec_commons.objects import views as arango_views
 from dogesec_commons.stixifier.views import ProfileView, ExtractorsView
-from stixify.web.topics import TopicView
+from stixify.web.topics import TopicView, internal_topic_evidence
 from stixify.web.obstracts import ingest
 from .web.views import FileView, JobView, ReportView, SchemaViewCached, HealthCheckView, TasksView
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
@@ -67,6 +67,7 @@ healthcheck.register('', HealthCheckView, "service-status-view")
 
 urlpatterns = [
     path("internal/obstracts/import/", ingest),
+    path("internal/topics/evidence/", internal_topic_evidence),
     path(f'api/healthcheck/', include(healthcheck.urls)),
     path(f'api/{API_VERSION}/', include(router.urls)),
     path('admin/', admin.site.urls),

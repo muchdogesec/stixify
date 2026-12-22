@@ -1,9 +1,16 @@
+import json
+import re
 import textwrap
 import uuid
+from secrets import compare_digest
 
 from django.conf import settings
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models import OuterRef, Q, Subquery
+from django.http import JsonResponse
+from django.views.decorators.cache import never_cache
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
 from django_filters.rest_framework import FilterSet, filters
 from drf_spectacular.utils import extend_schema, extend_schema_field, extend_schema_view
 from rest_framework import decorators, mixins, status, viewsets, serializers
@@ -11,12 +18,48 @@ from rest_framework.response import Response
 from stixify.web.serializers import BaseJobSerializer
 
 from stixify.classifier.models import Cluster, TopicContinuation, published_topics
+from stixify.classifier.tasks import public_embeddings
 from stixify.worker.topics import build_topic_clusters
 
 from . import autoschema as api_schema
 from . import models
 from dogesec_commons.utils import Pagination, Ordering
 from django_filters.rest_framework import DjangoFilterBackend
+
+
+@csrf_exempt
+@never_cache
+@require_POST
+def internal_topic_evidence(request):
+    """Return original file identities only for current eligible topic members."""
+    secret = settings.TOPIC_EVIDENCE_CORE_SECRET
+    if not secret:
+        return JsonResponse({}, status=404)
+    authorization = request.headers.get("Authorization", "")
+    if not compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
+        return JsonResponse({}, status=403)
+    if request.content_type != "application/json":
+        return JsonResponse({}, status=415)
+    if len(request.body) > 8192:
+        return JsonResponse({}, status=413)
+
+    try:
+        raw_ids = json.loads(request.body)
+        if not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= 100:
+            return JsonResponse({}, status=400)
+        file_ids = {uuid.UUID(value) for value in raw_ids}
+    except (ValueError, TypeError, AttributeError):
+        return JsonResponse({}, status=400)
+
+    eligible = public_embeddings().filter(clusters__in=published_topics()).values("pk")
+    evidence = models.File.objects.filter(
+        pk__in=file_ids, embedding_id__in=eligible, original_sha256__isnull=False,
+    ).values_list("pk", "original_sha256")
+    return JsonResponse({"evidence": {
+        str(file_id): fingerprint
+        for file_id, fingerprint in evidence
+        if re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+    }})
 
 
 class TopicBaseSerializer(serializers.ModelSerializer):

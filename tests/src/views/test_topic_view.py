@@ -181,6 +181,36 @@ def test_topic_membership_index_uses_current_public_topics(client, posts_with_cl
 
 
 @pytest.mark.django_db
+def test_internal_topic_evidence_only_returns_current_public_originals(settings, posts_with_clusters):
+    from django.test import Client
+
+    first, second, _ = posts_with_clusters
+    fingerprint = "a" * 64
+    File.objects.filter(pk__in=(first.pk, second.pk)).update(original_sha256=fingerprint)
+    settings.TOPIC_EVIDENCE_CORE_SECRET = "synthetic-test-credential"
+    ids = [str(first.pk), str(second.pk), str(uuid.uuid4())]
+    client = Client()
+    path = "/internal/topics/evidence/"
+
+    def request(data=ids, credential=settings.TOPIC_EVIDENCE_CORE_SECRET):
+        return client.post(path, data, content_type="application/json",
+                           HTTP_AUTHORIZATION=f"Bearer {credential}")
+
+    assert request(credential="incorrect").status_code == 403
+    assert request([str(first.pk)] * 101).status_code == 400
+    assert request([{"id": str(first.pk)}]).status_code == 400
+    result = request()
+    assert result.json() == {"evidence": {str(first.pk): fingerprint, str(second.pk): fingerprint}}
+    assert "no-store" in result["Cache-Control"]
+    File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.RED)
+    assert request().json() == {"evidence": {str(second.pk): fingerprint}}
+    ob_models.Job.objects.filter(file=second).update(state=ob_models.JobState.PENDING)
+    assert request().json() == {"evidence": {}}
+    settings.TOPIC_EVIDENCE_CORE_SECRET = ""
+    assert request().status_code == 404
+
+
+@pytest.mark.django_db
 def test_list_topics_uses_topic_serializer(client, posts_with_clusters, api_schema):
     resp = client.get("/api/v1/topics/")
     assert resp.status_code == 200
