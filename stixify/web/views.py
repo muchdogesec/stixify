@@ -48,7 +48,6 @@ from .models import (
     PAP_LEVEL_STIX_ID_MAPPING,
     TLP_LEVEL_STIX_ID_MAPPING,
     File,
-    FileImage,
     Job,
     JobType,
     PAP_Levels,
@@ -445,8 +444,8 @@ class FileView(
             raise exceptions.NotFound({"error": "No markdown for this file"})
 
         images = {
-            img.name: img.file.url
-            for img in FileImage.objects.filter(report_id=file_id)
+            img.name: img.read_url()
+            for img in obj.images.all()
         }
         resp_text = MarkdownImageReplacer.get_markdown(
             request.build_absolute_uri(),
@@ -1066,7 +1065,7 @@ class ReportView(viewsets.ViewSet):
         return returned == [None]
 
     @classmethod
-    def remove_report(cls, report_id):
+    def remove_report(cls, report_id, *, imported=False):
         db_service = ArangoDBService(
             settings.ARANGODB_DATABASE,
             [],
@@ -1078,6 +1077,46 @@ class ReportView(viewsets.ViewSet):
         )
         helper = ArangoDBHelper(settings.VIEW_NAME, request.Request(HttpRequest()))
         report_id = cls.fix_report_id(report_id)
+        if imported:
+            # A worker can die just after writing the graph. The search view
+            # may still be missing some or all of those vertices and edges.
+            # Delete from the backing collections and use the actual STIX IDs
+            # to restore the latest surviving versions of shared objects.
+            edge = settings.ARANGODB_COLLECTION + "_edge_collection"
+            vertex = settings.ARANGODB_COLLECTION + "_vertex_collection"
+            graph_changed = False
+            for collection in (edge, vertex):
+                if not helper.db.has_collection(collection):
+                    continue
+                removed = helper.execute_query(
+                    """
+                    FOR doc IN @@collection
+                    FILTER doc._stixify_report_id == @report_id
+                    REMOVE doc IN @@collection
+                    RETURN OLD.id
+                    """,
+                    bind_vars={"@collection": collection, "report_id": report_id},
+                    paginate=False,
+                )
+                if removed:
+                    graph_changed = True
+                    db_service.update_is_latest_several_chunked(removed, collection, edge)
+            if graph_changed:
+                # Reads use ArangoSearch. Do not acknowledge deletion while
+                # the view can still return a private copy from its old snapshot.
+                from arango.exceptions import AQLQueryExecuteError
+
+                try:
+                    helper.db.aql.execute(
+                        "FOR doc IN @@view SEARCH doc._stixify_report_id == @report_id "
+                        "OPTIONS {waitForSync: true} LIMIT 1 RETURN doc._key",
+                        bind_vars={"@view": settings.VIEW_NAME, "report_id": report_id},
+                    )
+                except AQLQueryExecuteError as exc:
+                    # A missing view has no stale results to synchronize.
+                    if exc.error_code != 1203:
+                        raise
+            return
         bind_vars = {
             "@collection": helper.collection,
             "report_id": report_id,

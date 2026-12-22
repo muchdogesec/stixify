@@ -3,14 +3,14 @@ import uuid
 
 from django.conf import settings
 from django.contrib.postgres.aggregates import ArrayAgg
-from django.db.models import Q
+from django.db.models import OuterRef, Q, Subquery
 from django_filters.rest_framework import FilterSet, filters
 from drf_spectacular.utils import extend_schema, extend_schema_field, extend_schema_view
 from rest_framework import decorators, mixins, status, viewsets, serializers
 from rest_framework.response import Response
 from stixify.web.serializers import BaseJobSerializer
 
-from stixify.classifier.models import Cluster, published_topics
+from stixify.classifier.models import Cluster, TopicContinuation, published_topics
 from stixify.worker.topics import build_topic_clusters
 
 from . import autoschema as api_schema
@@ -32,6 +32,7 @@ class TopicSerializer(TopicBaseSerializer):
 
 class TopicMembershipSerializer(TopicBaseSerializer):
     member_ids = serializers.ListField(child=serializers.UUIDField(), read_only=True)
+    previous_topic_id = serializers.UUIDField(read_only=True, allow_null=True)
 
 
 class TopicPostSerializer(serializers.ModelSerializer):
@@ -169,6 +170,9 @@ class TopicView(
                 "members__file",
                 filter=Q(members__file__tlp_level__in=(models.TLP_Levels.CLEAR, models.TLP_Levels.GREEN)),
                 distinct=True,
+            ),
+            previous_topic_id=Subquery(
+                TopicContinuation.objects.filter(next_topic_id=OuterRef("pk")).values("previous_topic_id")
             ),
         ).order_by("pk")
         page = self.paginate_queryset(topics)

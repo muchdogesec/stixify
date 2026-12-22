@@ -177,3 +177,30 @@ def test_build_topic_clusters_wrapper_passes_force():
     with patch("stixify.worker.topics.run_topic_clusters_job") as mock_runner:
         build_topic_clusters.run(job.id, force=True)
     mock_runner.assert_called_once_with(job.id, force=True)
+
+
+@pytest.mark.django_db
+def test_obstracts_excluded_from_forced_backfill_and_topic_labels(stixify_job):
+    file = stixify_job.file
+    # Make the fixture otherwise eligible, so a change in visibility cannot
+    # accidentally enable provider work on a saved extraction.
+    file.tlp_level = models.TLP_Levels.GREEN
+    file.save(update_fields=["tlp_level"])
+    stixify_job.state = models.JobState.COMPLETED
+    stixify_job.save(update_fields=["state"])
+    with patch("stixify.web.models.compute_embedding_for_document") as provider:
+        file.create_embedding(force=True)
+        provider.assert_called_once()
+        file.embedding.embedding = [0.01] * 512
+        file.embedding.save()
+        assert classifier_tasks.public_embeddings().filter(pk=file.pk).exists()
+        provider.reset_mock()
+        file.obstracts_post_id = uuid.uuid4()
+        file.save(update_fields=["obstracts_post_id"])
+        file.create_embedding(force=True)
+        provider.assert_not_called()
+        assert not classifier_tasks.public_embeddings().filter(pk=file.pk).exists()
+    job = models.Job.objects.create(type=models.JobType.BUILD_EMBEDDINGS)
+    with patch("stixify.worker.topics._build_topic_embedding_for_file") as build:
+        run_topic_embeddings_job(job.pk, force=True, include_non_incident=True)
+        build.assert_not_called()

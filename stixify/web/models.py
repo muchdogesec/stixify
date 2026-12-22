@@ -119,6 +119,7 @@ class File(CommonSTIXProps):
     added = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
     file = models.FileField(max_length=1024, upload_to=upload_to_func)
+    obstracts_post_id = models.UUIDField(null=True, editable=False)
     original_sha256 = models.CharField(max_length=64, null=True, editable=False)
     identity = models.ForeignKey(Identity, on_delete=models.CASCADE, default=None)
     profile = models.ForeignKey(Profile, on_delete=models.PROTECT)
@@ -272,6 +273,8 @@ class File(CommonSTIXProps):
         return results
 
     def create_embedding(file, force=False, include_non_incident=False):
+        if file.obstracts_post_id:
+            return
         should_embed = file.ai_describes_incident or include_non_incident
         if force or (file.embedding is None and should_embed):
             logging.info(f"creating embedding for file {file.id}")
@@ -291,13 +294,35 @@ class File(CommonSTIXProps):
 @receiver(post_delete, sender=File)
 def remove_reports_on_delete(sender, instance: File, **kwargs):
     from .views import ReportView
-    ReportView.remove_report(instance.report_id)
+    if instance.obstracts_post_id:
+        ReportView.remove_report(instance.report_id, imported=True)
+        # File owns the copied vector but the FK points from File to the vector.
+        # Django also detaches jobs, which would otherwise retain the source URL and title.
+        if instance.embedding_id == instance.pk:
+            DocumentEmbedding.objects.filter(pk=instance.pk).delete()
+        Job.objects.filter(pk=instance.pk, file__isnull=True).update(extra=None, error=None)
+    else:
+        ReportView.remove_report(instance.report_id)
 
 
 class FileImage(models.Model):
     report = models.ForeignKey(File, related_name='images', on_delete=models.CASCADE)
     file = models.ImageField(upload_to=upload_to_func, max_length=1024)
     name = models.CharField(max_length=256)
+
+    def read_url(self):
+        # Custom-domain URLs are unsigned and cannot read a private R2 bucket.
+        # Sign only on demand, never as part of the saved Markdown or graph.
+        if self.report.obstracts_post_id:
+            from storages.backends.s3 import S3Storage
+
+            storage = self.file.storage
+            if isinstance(storage, S3Storage):
+                key = "/".join(filter(None, (storage.location.strip("/"), self.file.name)))
+                return storage.connection.meta.client.generate_presigned_url(
+                    "get_object", Params={"Bucket": storage.bucket_name, "Key": key}, ExpiresIn=900,
+                )
+        return self.file.url
 
 
 class JobState(models.TextChoices):
@@ -409,3 +434,10 @@ class PDFConversionReservation(models.Model):
                 fields=["job_id", "file_id"], name="unique_pdf_conversion_attempt",
             ),
         ]
+
+
+class ObstractsUpload(models.Model):
+    """Object keys reserved before an import transaction starts writing files."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created = models.DateTimeField(auto_now_add=True, db_index=True)
+    keys = models.JSONField()
