@@ -154,6 +154,8 @@ def test_list_topics_label_filter(
 @pytest.mark.django_db
 def test_topic_membership_index_uses_current_public_topics(client, posts_with_clusters, api_schema):
     file1, file2, _ = posts_with_clusters
+    previous_topic_id = uuid.uuid4()
+    TopicContinuation.objects.create(previous_topic_id=previous_topic_id, next_topic_id=CLUSTER_1_ID)
     route = "/api/v1/topics/memberships/"
     first_page = client.get(route, query_params={"page_size": 1})
     assert first_page.status_code == 200
@@ -162,6 +164,7 @@ def test_topic_membership_index_uses_current_public_topics(client, posts_with_cl
     topic = first_page.data["topics"][0]
     assert topic["id"] == str(CLUSTER_1_ID)
     assert set(topic["member_ids"]) == {str(file1.pk), str(file2.pk)}
+    assert topic["previous_topic_id"] == str(previous_topic_id)
     api_schema[route]["GET"].validate_response(Transport.get_st_response(first_page))
 
     file1.tlp_level = ob_models.TLP_Levels.RED
@@ -173,6 +176,8 @@ def test_topic_membership_index_uses_current_public_topics(client, posts_with_cl
     topic = after_withdrawal.data["topics"][0]
     assert topic["id"] == str(CLUSTER_2_ID)
     assert topic["member_ids"] == [str(file2.pk)]
+    assert topic["previous_topic_id"] is None
+    assert str(previous_topic_id) not in str(after_withdrawal.data)
 
 
 @pytest.mark.django_db
