@@ -192,8 +192,8 @@ def test_internal_topic_evidence_only_returns_current_public_originals(settings,
     client = Client()
     path = "/internal/topics/evidence/"
 
-    def request(data=ids, credential=settings.TOPIC_EVIDENCE_CORE_SECRET):
-        return client.post(path, data, content_type="application/json",
+    def request(data=ids, credential=settings.TOPIC_EVIDENCE_CORE_SECRET, topic_id=CLUSTER_1_ID):
+        return client.post(path, {"report_ids": data, "topic_id": str(topic_id)}, content_type="application/json",
                            HTTP_AUTHORIZATION=f"Bearer {credential}")
 
     assert request(credential="incorrect").status_code == 403
@@ -202,10 +202,12 @@ def test_internal_topic_evidence_only_returns_current_public_originals(settings,
     result = request()
     assert result.json() == {"evidence": {str(first.pk): fingerprint, str(second.pk): fingerprint}}
     assert "no-store" in result["Cache-Control"]
+    assert request(topic_id=CLUSTER_2_ID).json() == {"evidence": {str(second.pk): fingerprint}}
+    assert request(topic_id=HIDDEN_CLUSTER_ID).json() == {"evidence": {}}
     File.objects.filter(pk=first.pk).update(tlp_level=ob_models.TLP_Levels.RED)
-    assert request().json() == {"evidence": {str(second.pk): fingerprint}}
+    assert request(topic_id=CLUSTER_2_ID).json() == {"evidence": {str(second.pk): fingerprint}}
     ob_models.Job.objects.filter(file=second).update(state=ob_models.JobState.PENDING)
-    assert request().json() == {"evidence": {}}
+    assert request(topic_id=CLUSTER_2_ID).json() == {"evidence": {}}
     settings.TOPIC_EVIDENCE_CORE_SECRET = ""
     assert request().status_code == 404
 

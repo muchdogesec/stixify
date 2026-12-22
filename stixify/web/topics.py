@@ -44,14 +44,17 @@ def internal_topic_evidence(request):
         return JsonResponse({}, status=413)
 
     try:
-        raw_ids = json.loads(request.body)
+        payload = json.loads(request.body)
+        topic_id = uuid.UUID(payload["topic_id"])
+        raw_ids = payload["report_ids"]
         if not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= 100:
             return JsonResponse({}, status=400)
         file_ids = {uuid.UUID(value) for value in raw_ids}
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, KeyError):
         return JsonResponse({}, status=400)
 
-    eligible = public_embeddings().filter(clusters__in=published_topics()).values("pk")
+    topic = published_topics().filter(pk=topic_id)
+    eligible = public_embeddings().filter(clusters__in=topic).values("pk")
     evidence = models.File.objects.filter(
         pk__in=file_ids, embedding_id__in=eligible, original_sha256__isnull=False,
     ).values_list("pk", "original_sha256")
