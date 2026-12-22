@@ -26,7 +26,7 @@ from .candidates import (
 from .evaluation import (
     completed_original_import, public_input_eligibility, reviewed_shortlist_ranks, score_reviewed_pairs,
 )
-from .models import DocumentEmbedding, Cluster, published_topics
+from .models import DocumentEmbedding, Cluster, TopicContinuation, published_topics
 
 
 PUBLIC_LEVELS = (TLP_Levels.CLEAR, TLP_Levels.GREEN)
@@ -285,6 +285,37 @@ def _public_membership_changes(groups):
     }
 
 
+def _public_topic_continuations(previous_members, groups):
+    """Keep only a one-to-one continuation with retained majority evidence."""
+    previous_by_member = defaultdict(set)
+    for topic_id, members in previous_members.items():
+        for member in members:
+            previous_by_member[member].add(topic_id)
+
+    topic_candidates = defaultdict(set)
+    candidate_topics = {}
+    candidate_members = {label: set(members) for label, members in groups.items()}
+    for label, members in candidate_members.items():
+        overlaps = {topic_id for member in members for topic_id in previous_by_member.get(member, ())}
+        candidate_topics[label] = overlaps
+        for topic_id in overlaps:
+            topic_candidates[topic_id].add(label)
+
+    continuations = {}
+    for topic_id, candidates in topic_candidates.items():
+        if len(candidates) != 1:
+            continue
+        label, = candidates
+        previous = previous_members[topic_id]
+        if (
+            candidate_topics[label] == {topic_id}
+            and previous <= candidate_members[label]
+            and len(previous) * 2 > len(candidate_members[label])
+        ):
+            continuations[topic_id] = label
+    return continuations
+
+
 def _exclude_reviewed_reports(groups, report_ids, min_group_size):
     if not report_ids:
         return groups
@@ -429,6 +460,14 @@ def _run_full_clustering(
         ):
             raise RuntimeError("Public topic inputs changed during labeling. Run the preview again.")
         old_cluster_ids = list(Cluster.objects.values_list("pk", flat=True))
+        previous_members = defaultdict(set)
+        eligible_memberships = Cluster.members.through.objects.filter(
+            cluster_id__in=published_topics().values("pk"),
+            documentembedding_id__in=public_embeddings().values("pk"),
+        ).values_list("cluster_id", "documentembedding_id")
+        for topic_id, member in eligible_memberships.iterator(chunk_size=2000):
+            previous_members[topic_id].add(member)
+        continuations = _public_topic_continuations(previous_members, label_to_members)
         label_to_cluster_id = {}
         for label, member_ids in label_to_members.items():
             cluster = new_cluster(member_ids)
@@ -436,6 +475,10 @@ def _run_full_clustering(
             cluster.public_member_count = len(member_ids)
             cluster.save(update_fields=["label", "description", "public_member_count"])
             label_to_cluster_id[label] = str(cluster.pk)
+        TopicContinuation.objects.bulk_create([
+            TopicContinuation(previous_topic_id=topic_id, next_topic_id=label_to_cluster_id[label])
+            for topic_id, label in continuations.items()
+        ])
         Cluster.objects.filter(pk__in=old_cluster_ids).delete()
         _save_topic_model(model_path, {
             "clusterer": clusterer,

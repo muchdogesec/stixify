@@ -33,6 +33,14 @@ class Cluster(models.Model):
         return f"Cluster {self.pk}: {self.label or '<unlabeled>'}"
 
 
+class TopicContinuation(models.Model):
+    """An unambiguous public continuation recorded with a full publication."""
+
+    previous_topic_id = models.UUIDField(primary_key=True, editable=False)
+    next_topic_id = models.UUIDField(unique=True, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
 def published_topics():
     from stixify.web.models import TLP_Levels
 

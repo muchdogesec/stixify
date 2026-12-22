@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-from stixify.classifier.models import Cluster, DocumentEmbedding
+from stixify.classifier.models import Cluster, DocumentEmbedding, TopicContinuation
 from stixify.web.models import File
 from stixify.web.topics import TopicDetailSerializer, TopicSerializer, TopicView
 from stixify.web import models as ob_models
@@ -154,6 +154,8 @@ def test_list_topics_label_filter(
 @pytest.mark.django_db
 def test_topic_membership_index_uses_current_public_topics(client, posts_with_clusters, api_schema):
     file1, file2, _ = posts_with_clusters
+    previous_topic_id = uuid.uuid4()
+    TopicContinuation.objects.create(previous_topic_id=previous_topic_id, next_topic_id=CLUSTER_1_ID)
     route = "/api/v1/topics/memberships/"
     first_page = client.get(route, query_params={"page_size": 1})
     assert first_page.status_code == 200
@@ -162,6 +164,7 @@ def test_topic_membership_index_uses_current_public_topics(client, posts_with_cl
     topic = first_page.data["topics"][0]
     assert topic["id"] == str(CLUSTER_1_ID)
     assert set(topic["member_ids"]) == {str(file1.pk), str(file2.pk)}
+    assert topic["previous_topic_id"] == str(previous_topic_id)
     api_schema[route]["GET"].validate_response(Transport.get_st_response(first_page))
 
     file1.tlp_level = ob_models.TLP_Levels.RED
@@ -173,6 +176,8 @@ def test_topic_membership_index_uses_current_public_topics(client, posts_with_cl
     topic = after_withdrawal.data["topics"][0]
     assert topic["id"] == str(CLUSTER_2_ID)
     assert topic["member_ids"] == [str(file2.pk)]
+    assert topic["previous_topic_id"] is None
+    assert str(previous_topic_id) not in str(after_withdrawal.data)
 
 
 @pytest.mark.django_db
@@ -513,10 +518,30 @@ def test_full_topic_rebuild_checks_visibility_again_after_labeling(tmp_path, pos
     assert not model_path.exists()
 
 
+@pytest.mark.parametrize(
+    ("previous", "candidates", "expected"),
+    [
+        ({"old": {1, 2}}, {0: [1, 2]}, {"old": 0}),
+        ({"old": {1, 2}}, {0: [1, 2, 3]}, {"old": 0}),
+        ({"old": {1, 2}}, {0: [1, 2, 3, 4]}, {}),
+        ({"old": {1, 2}}, {0: [1, 2], 1: [2, 3]}, {}),
+        ({"old": {1, 2}}, {0: [1, 3], 1: [2, 4]}, {}),
+        ({"old": {1, 2}, "other": {3, 4}}, {0: [1, 2, 3, 4]}, {}),
+        ({"old": {1, 2, 3}}, {0: [1, 2]}, {}),
+        ({"old": {1, 2}}, {0: [3, 4]}, {}),
+    ],
+)
+def test_topic_continuation_requires_unambiguous_retained_members(previous, candidates, expected):
+    from stixify.classifier.tasks import _public_topic_continuations
+
+    assert _public_topic_continuations(previous, candidates) == expected
+
+
 @pytest.mark.django_db
 def test_full_topic_rebuild_rolls_back_if_replacing_the_model_fails(tmp_path, posts_with_clusters):
     from stixify.classifier.tasks import _run_full_clustering
 
+    Cluster.objects.filter(pk=CLUSTER_2_ID).update(public_member_count=None)
     _, _, data = posts_with_clusters
     ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
     previous = set(Cluster.objects.values_list("pk", flat=True))
@@ -533,6 +558,7 @@ def test_full_topic_rebuild_rolls_back_if_replacing_the_model_fails(tmp_path, po
 
     assert set(Cluster.objects.values_list("pk", flat=True)) == previous
     assert model_path.read_bytes() == b"previous model"
+    assert not TopicContinuation.objects.exists()
 
 
 @pytest.mark.django_db
@@ -541,6 +567,7 @@ def test_full_topic_rebuild_replaces_topics_with_labelled_members(tmp_path, post
 
     from stixify.classifier.tasks import _run_full_clustering, preview_topic_clusters
 
+    Cluster.objects.filter(pk=CLUSTER_2_ID).update(public_member_count=None)
     _, _, data = posts_with_clusters
     ids = [uuid.UUID(data[key].pk) for key in ("emb1", "emb2")]
     model_path = tmp_path / "model"
@@ -556,6 +583,9 @@ def test_full_topic_rebuild_replaces_topics_with_labelled_members(tmp_path, post
     assert (published.label, published.public_member_count) == ("Verified incident", 2)
     assert set(published.members.values_list("pk", flat=True)) == set(ids)
     assert joblib.load(model_path)["label_to_cluster_id"] == {0: str(published.pk)}
+    assert list(TopicContinuation.objects.values_list("previous_topic_id", "next_topic_id")) == [
+        (CLUSTER_1_ID, published.pk),
+    ]
 
 
 @pytest.mark.django_db
