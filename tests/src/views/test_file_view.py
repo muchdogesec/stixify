@@ -903,6 +903,39 @@ def test_exact_matches_require_public_completed_reports_with_identical_bytes(cli
 
 
 @pytest.mark.django_db
+def test_exact_match_groups_return_only_submitted_public_completed_files(client, more_files, api_schema):
+    first, second, third = more_files
+    digest = sha256(b"same uploaded bytes").hexdigest()
+    models.File.objects.filter(pk__in=[report.pk for report in more_files]).update(
+        original_sha256=digest, tlp_level=models.TLP_Levels.GREEN,
+    )
+    for report in (first, second):
+        models.Job.objects.create(file=report, state=models.JobState.COMPLETED)
+    third_job = models.Job.objects.create(file=third)
+    url = "/api/v1/files/exact_match_groups/"
+
+    def submit(*ids):
+        return client.post(url, data={"file_ids": [str(identifier) for identifier in ids]}, content_type="application/json")
+
+    response = submit(first.pk, second.pk, third.pk)
+    assert response.status_code == 200
+    assert response.json() == {"groups": [{"file_ids": sorted([str(first.pk), str(second.pk)])}]}
+    assert response["Cache-Control"] == "private, no-store"
+    api_schema[url]["POST"].validate_response(Transport.get_st_response(response))
+
+    third_job.state = models.JobState.COMPLETED
+    third_job.save(update_fields=["state"])
+    unknown = uuid.uuid4()
+    assert submit(first.pk, second.pk, unknown).json() == response.json()
+    assert submit(first.pk, second.pk, third.pk).json() == {
+        "groups": [{"file_ids": sorted([str(report.pk) for report in more_files])}],
+    }
+    models.File.objects.filter(pk=second.pk).update(tlp_level=models.TLP_Levels.RED)
+    assert submit(first.pk, second.pk).json() == {"groups": []}
+    assert submit(*([first.pk] * 33)).status_code == 400
+
+
+@pytest.mark.django_db
 def test_similar_files_filters_candidate_owner_before_ranking(client, more_files):
     viewed, same_team, other_team, *_ = more_files
     other_team.identity = models.Identity.objects.create(

@@ -181,6 +181,14 @@ class ExactFileMatchSerializer(serializers.ModelSerializer):
         fields = ["id"]
 
 
+class ExactFileGroupSerializer(serializers.Serializer):
+    file_ids = serializers.ListField(child=serializers.UUIDField(), min_length=2, max_length=32)
+
+
+class ExactFileGroupsSerializer(serializers.Serializer):
+    groups = ExactFileGroupSerializer(many=True)
+
+
 class FilePatchSerializer(FileSerializer):
     class Meta:
         model = File
