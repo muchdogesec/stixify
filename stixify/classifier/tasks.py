@@ -50,6 +50,7 @@ def public_embeddings():
     return DocumentEmbedding.objects.filter(
         Exists(completed_original_import("file__pk")),
         embedding__isnull=False, file__tlp_level__in=PUBLIC_LEVELS,
+        file__obstracts_post_id__isnull=True,
     )
 
 

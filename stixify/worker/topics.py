@@ -37,7 +37,7 @@ def run_topic_embeddings_job(
     job.extra.setdefault("failed_processes", 0)
     job.extra.setdefault("errors", [])
     try:
-        qs = models.File.objects.all()
+        qs = models.File.objects.filter(obstracts_post_id__isnull=True)
         if not include_non_incident:
             qs = qs.filter(ai_describes_incident=True)
 
