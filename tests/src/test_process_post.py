@@ -796,6 +796,7 @@ def test_object_value_replacement_rolls_back_on_insert_failure(stixify_file):
     (2, "", None),
     (2, "bulk-test", "bulk-test"),
 ])
+@pytest.mark.django_db
 def test_bulk_routing_sets_queue_on_every_chain_step(settings, file_count, queue_name, expected):
     from types import SimpleNamespace
 
@@ -1056,3 +1057,124 @@ def test_import_reports_durable_stages_without_overwriting_terminal_state(stixif
     job.refresh_from_db()
     assert job.state == models.JobState.CANCELED
     assert job.extra["report_stage"] == "publishing"
+
+
+@pytest.mark.django_db
+@override_settings(OBSTRACTS_IMPORT_QUEUE="replay")
+def test_obstracts_replays_saved_object_without_provider_or_conversion(stixify_job, cleanup_report_graph, settings):
+    cleanup_report_graph(stixify_job.file.report_id)
+    file = stixify_job.file
+    file.obstracts_post_id = uuid.uuid4()
+    file.markdown_file.save("source.md", ContentFile(b"Saved IP 192.0.2.1"))
+    file.txt2stix_data = {"extractions": {"pattern": [
+        {"type": "pattern_ipv4_address_only", "value": "192.0.2.1", "id": "ex_0"},
+        {"type": "pattern_ipv4_address_only", "value": "192.0.2.2", "id": "ex_1"},
+    ]}, "relationships": {"relationships": [
+        {"source_ref": "ex_0", "target_ref": "ex_1", "relationship_type": "related-to"}
+    ]}}
+    file.save()
+    file.txt2stix_data["navigator_layer"] = [{
+        "domain": "enterprise-attack",
+        "metadata": [{"name": "report_id", "value": "report--source"}],
+        "techniques": [{"techniqueID": "T1505.001", "score": 74, "comment": "Saved evidence"}],
+    }]
+    file.save(update_fields=["txt2stix_data"])
+    file.profile.ai_settings_extractions = ["openai:example"]
+    file.profile.ai_settings_relationships = "openai:example"
+    file.profile.ai_content_check_provider = "openai:example"
+    file.profile.ai_create_attack_flow = True
+    file.profile.ai_create_attack_navigator_layer = True
+    file.profile.save()
+    with (
+        patch("txt2stix.txt2stix.parse_model") as provider,
+        patch("txt2stix.txt2stix.extraction_phase") as extraction,
+        patch("txt2stix.attack_flow.extract_attack_flow_and_navigator") as flow,
+        patch("stixify.web.models.compute_embedding_for_document") as embedding,
+        patch.object(StixifyProcessor, "file2txt") as conversion,
+    ):
+        new_task(stixify_job)
+        stixify_job.refresh_from_db()
+        assert stixify_job.state == "completed", stixify_job.error
+        file.refresh_from_db()
+        file.create_embedding(force=True)
+        for spy in (provider, extraction, flow, embedding, conversion):
+            spy.assert_not_called()
+        assert file.object_values.filter(type="ipv4-addr", values__value="192.0.2.1").exists()
+        with file.markdown_file.open("rb") as source:
+            assert source.read() == b"Saved IP 192.0.2.1"
+        assert file.profile.ai_create_attack_flow
+        assert file.txt2stix_data["relationships"]["relationships"][0]["target_ref"] == "ex_1"
+        layer, = file.txt2stix_data["navigator_layer"]
+        assert layer["metadata"] == [{"name": "report_id", "value": file.report_id}]
+        assert layer["techniques"][0]["score"] == 74
+        assert layer["techniques"][0]["comment"] == "Saved evidence"
+
+    from arango import ArangoClient
+    db = ArangoClient(hosts=settings.ARANGODB_HOST_URL).db(
+        settings.ARANGODB_DATABASE + "_database", username=settings.ARANGODB_USERNAME,
+        password=settings.ARANGODB_PASSWORD,
+    )
+    report_id = file.report_id
+
+    def markers(kind):
+        return list(db.aql.execute(
+            "FOR doc IN @@collection FILTER doc._stixify_report_id == @id RETURN doc._obstracts_import",
+            bind_vars={"@collection": f"{settings.ARANGODB_COLLECTION}_{kind}_collection", "id": report_id},
+        ))
+
+    for kind in ("edge", "vertex"):
+        assert set(markers(kind)) == {True}
+    # Deletion must not depend on the asynchronous search index.
+    with override_settings(VIEW_NAME="unavailable_search_view"):
+        file.delete()
+    assert markers("edge") == markers("vertex") == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("raw", [None, {}, {"extractions": {}, "unknown": True}])
+def test_obstracts_missing_or_incompatible_data_never_extracts(stixify_file, raw):
+    from stixify.worker.process_post import _process_file
+
+    stixify_file.obstracts_post_id = uuid.uuid4()
+    stixify_file.txt2stix_data = raw
+    processor = MagicMock()
+    with pytest.raises(ValueError):
+        _process_file(processor, models.Job(), stixify_file)
+    processor.file2txt.assert_not_called()
+    processor.txt2stix.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_obstracts_bulk_replay_queue_is_mandatory(settings, stixify_file):
+    from types import SimpleNamespace
+
+    stixify_file.obstracts_post_id = uuid.uuid4()
+    stixify_file.save()
+    ids = [str(uuid.uuid4()), str(stixify_file.pk)]
+    job = SimpleNamespace(id=uuid.uuid4(), type=models.JobType.REPROCESS_FILES, extra={"file_ids": ids})
+    settings.BULK_REPROCESS_QUEUE = "ordinary"
+    settings.OBSTRACTS_IMPORT_QUEUE = ""
+    with pytest.raises(RuntimeError):
+        new_task(job)
+    settings.OBSTRACTS_IMPORT_QUEUE = "isolated"
+    with patch("stixify.worker.tasks.chain") as make_chain:
+        new_task(job)
+    assert [step.options["queue"] for step in make_chain.call_args.args] == ["ordinary", "isolated"]
+
+
+@pytest.mark.django_db
+def test_obstracts_rejects_unresolved_relationship(stixify_file):
+    from stixify.worker.process_post import _replay_obstracts
+
+    stixify_file.markdown_file.save("source.md", ContentFile(b"Example"))
+    stixify_file.txt2stix_data = {
+        "extractions": {},
+        "relationships": {"relationships": [
+            {"source_ref": "missing", "target_ref": "missing2", "relationship_type": "related-to"}
+        ]},
+    }
+    processor = MagicMock()
+    processor.profile = stixify_file.profile
+    with pytest.raises(ValueError, match="Unresolved"):
+        _replay_obstracts(processor, stixify_file)
+    processor.bundler.add_ai_relationship.assert_not_called()

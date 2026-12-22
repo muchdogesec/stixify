@@ -30,3 +30,11 @@ if int(os.getenv("REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS", "0")) > 0:
         "schedule": timedelta(minutes=1),
         "options": {"expires": 60},
     }
+
+
+if os.getenv("OBSTRACTS_IMPORT_QUEUE"):
+    app.conf.beat_schedule["sweep_obstracts_uploads"] = {
+        "task": "stixify.worker.tasks.sweep_obstracts_uploads",
+        "schedule": timedelta(minutes=15),
+        "options": {"queue": os.environ["OBSTRACTS_IMPORT_QUEUE"], "expires": 900},
+    }

@@ -154,9 +154,21 @@ def new_task(job: Job):
         if settings.BULK_REPROCESS_QUEUE and len(file_ids) > 1:
             for step in steps:
                 step.set(queue=settings.BULK_REPROCESS_QUEUE)
+        replay_ids = {str(pk) for pk in models.File.objects.filter(
+            pk__in=file_ids, obstracts_post_id__isnull=False,
+        ).values_list("pk", flat=True)}
+        for file_id, step in zip(file_ids, steps):
+            if str(file_id) in replay_ids:
+                if not settings.OBSTRACTS_IMPORT_QUEUE:
+                    raise RuntimeError("Obstracts worker queue is disabled")
+                step.set(queue=settings.OBSTRACTS_IMPORT_QUEUE)
         task = chain(*steps)
     else:
         task = process_post.si(job.id)
+        if job.file_id and job.file.obstracts_post_id:
+            if not settings.OBSTRACTS_IMPORT_QUEUE:
+                raise RuntimeError("Obstracts worker queue is disabled")
+            task.set(queue=settings.OBSTRACTS_IMPORT_QUEUE)
         if job.type == models.JobType.IMPORT_FILE and settings.REPORT_IMPORT_TASK_TIMEOUT_SECONDS:
             limit = settings.REPORT_IMPORT_TASK_TIMEOUT_SECONDS
             task.set(soft_time_limit=limit, time_limit=limit + settings.REPORT_TASK_TIMEOUT_GRACE_SECONDS)
@@ -295,3 +307,14 @@ def expire_pending_report_imports():
             _expire_pending_import(job_id)
         except Job.DoesNotExist:
             continue
+
+
+@shared_task
+def sweep_obstracts_uploads():
+    from stixify.web.obstracts import discard_upload
+
+    expired = models.ObstractsUpload.objects.filter(
+        created__lt=timezone.now() - timedelta(hours=1),
+    ).order_by("created").values_list("pk", flat=True)[:100]
+    for pk in list(expired):
+        discard_upload(pk)

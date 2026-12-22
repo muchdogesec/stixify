@@ -143,7 +143,7 @@ class FileSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = File
-        exclude = ['profile', "markdown_file", "txt2stix_data", "pdf_file", "identity", "embedding", "original_sha256"]
+        exclude = ['profile', "markdown_file", "txt2stix_data", "pdf_file", "identity", "embedding", "original_sha256", "obstracts_post_id"]
         read_only_fields = ["added", "updated"]
 
     def validate(self, attrs):
@@ -202,8 +202,8 @@ class ImageSerializer(serializers.ModelSerializer):
     @extend_schema_field(serializers.CharField())
     def get_url(self, instance):
         request = self.context.get('request')
-        if instance.file and hasattr(instance.file, 'url'):
-            photo_url = instance.file.url
+        if instance.file:
+            photo_url = instance.read_url()
             return request.build_absolute_uri(photo_url)
         return None
 

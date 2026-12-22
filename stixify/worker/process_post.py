@@ -1,5 +1,6 @@
 import logging
 from contextlib import contextmanager
+from copy import copy, deepcopy
 from time import monotonic
 
 from celery.exceptions import SoftTimeLimitExceeded
@@ -151,13 +152,85 @@ def _set_import_stage(job, file, stage):
         transaction.on_commit(lambda: schedule_hosted_stage(job.pk, file, stage), robust=True)
 
 
+def _replay_obstracts(processor, file):
+    # Keep this policy on the file so subsequent retries and reprocessing
+    # cannot fall through to extraction, even with a different job profile.
+    # Hosted TAXII must gate the entire graph until the final source check commits.
+    processor.extra_data["_obstracts_import"] = True
+    raw = file.txt2stix_data
+    if not isinstance(raw, dict) or not ({"extractions", "content_check"} & raw.keys()):
+        raise ValueError("Missing saved Obstracts extraction")
+    if raw.keys() - Txt2StixData.model_fields.keys():
+        raise ValueError("Unsupported Obstracts extraction schema")
+    data = Txt2StixData.model_validate(deepcopy(raw))
+    if data.extractions is None and data.content_check is None:
+        raise ValueError("Invalid saved Obstracts extraction")
+    with file.markdown_file.open("rb") as markdown:
+        processor.output_md = markdown.read().decode()
+    if not processor.output_md.strip():
+        raise ValueError("Empty Obstracts Markdown")
+
+    profile = copy(processor.profile)
+    profile.ai_settings_extractions = []
+    profile.ai_settings_relationships = None
+    profile.ai_content_check_provider = None
+    # txt2stix would infer a missing flow if either option were enabled.
+    profile.ai_create_attack_flow = bool(data.attack_flow)
+    profile.ai_create_attack_navigator_layer = False
+    items = [item for group in (data.extractions or {}).values() for item in group]
+    profile.extractions = sorted({item["type"] for item in items})
+    processor.profile = profile
+    # The library's relationship loop logs the payload and ignores errors.
+    # Rebuild explicitly and only accept endpoints from this bundle.
+    saved = data.relationships
+    flow = deepcopy(data.attack_flow)
+    # txt2stix replaces layers while building a flow. Preserve saved scores,
+    # comments and versions, including layers saved without a flow.
+    layers = data.navigator_layer
+    domains = set()
+    for layer in layers or []:
+        domain = layer.get("domain")
+        if domain not in {"enterprise-attack", "ics-attack", "mobile-attack"} or domain in domains:
+            raise ValueError("Invalid saved Navigator domain")
+        domains.add(domain)
+        if not isinstance(layer.get("techniques"), list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("techniqueID"), str)
+            for item in layer["techniques"]
+        ):
+            raise ValueError("Invalid saved Navigator techniques")
+        metadata = [m for m in layer.get("metadata", []) if m.get("name") != "report_id"]
+        layer["metadata"] = [*metadata, {"name": "report_id", "value": file.report_id}]
+    data.relationships = {}
+    processor.txt2stix(data, strict=True)
+    data.relationships = saved
+    if layers is not None:
+        data.navigator_layer = layers
+    if data.attack_flow != flow:
+        raise ValueError("Unable to replay saved ATT&CK artifacts")
+    bundler = processor.bundler
+    ids = {obj["id"] for obj in bundler.bundle.objects}
+    extracted = {item["id"] for item in items}
+    for relation in (saved or {}).get("relationships", []):
+        endpoints = [relation["source_ref"], relation["target_ref"]]
+        for key in endpoints:
+            refs = bundler.id_map.get(key)
+            if key not in extracted or not refs or not ids.issuperset(refs):
+                raise ValueError("Unresolved saved Obstracts relationship")
+        bundler.add_ai_relationship(relation)
+    if any(item.get("error") for item in items):
+        raise ValueError("Unable to rebuild saved Obstracts objects")
+
+
 def _process_file(processor, job, file):
     profile = processor.profile
     fingerprint = None
     skip_extraction = _reprocess_skips_extraction(job)
     is_reprocess = job.type == models.JobType.REPROCESS_FILES
 
-    if is_reprocess and skip_extraction:
+    if file.obstracts_post_id:
+        with _time_stage(job.id, file.id, "obstracts_replay"):
+            _replay_obstracts(processor, file)
+    elif is_reprocess and skip_extraction:
         with file.markdown_file.open("rb") as markdown:
             processor.output_md = markdown.read().decode()
         if not file.txt2stix_data:
@@ -270,7 +343,7 @@ def process_post_impl(job_id, file_id=None, *args):
         ):
             processing_profile = Profile.objects.get(pk=job.extra["profile_id"])
         with _time_stage(job.id, file.id, "load_input"):
-            reuse_extraction = (
+            reuse_extraction = file.obstracts_post_id or (
                 job.type == models.JobType.REPROCESS_FILES
                 and _reprocess_skips_extraction(job)
             )
@@ -326,6 +399,8 @@ def process_post_impl(job_id, file_id=None, *args):
                 file.profile_id = new_profile_id
                 file.save(update_fields=["profile"])
             file.set_txt2stix_data(processor.txt2stix_data)
+            if file.obstracts_post_id:
+                return
             with _time_stage(job.id, file.id, "embedding"):
                 file.create_embedding(include_non_incident=settings.CREATE_EMBEDDING_INCLUDE_NON_INCIDENT)
 
@@ -367,7 +442,7 @@ def process_post_impl(job_id, file_id=None, *args):
                 if not detached_reprocess:
                     persist_metadata()
 
-                if job.type == models.JobType.IMPORT_FILE:
+                if job.type == models.JobType.IMPORT_FILE and not file.obstracts_post_id:
                     file.markdown_file.save("markdown.md", processor.md_file.open(), save=True)
                     models.FileImage.objects.filter(report=file).delete()
 
