@@ -9,6 +9,11 @@ app = Celery("stixify-beat")
 app.config_from_object("os:environ", namespace="CELERY")
 
 app.conf.beat_schedule = {
+    "expire_pending_withdrawal_rebuilds": {
+        "task": "stixify.worker.tasks.expire_pending_withdrawal_rebuilds",
+        "schedule": timedelta(minutes=1),
+        "options": {"expires": 60},
+    },
     "reconcile_provisional_cves": {
         "task": "stixify.worker.tasks.reconcile_provisional_cves",
         "schedule": crontab(hour=3, minute=30),

@@ -40,6 +40,7 @@ from django.conf import settings
 from dogesec_commons.objects.helpers import ArangoDBHelper
 
 from stixify.web.autoschema import DEFAULT_400_ERROR, DEFAULT_404_ERROR
+from stixify.web.withdrawals import lock_file_for_report_mutation, quarantined_file_ids, quarantined_report_ids
 
 if typing.TYPE_CHECKING:
     from stixify import settings
@@ -278,7 +279,7 @@ class FileView(
     minmax_date_fields = ["created"]
 
     def get_queryset(self):
-        return File.objects.all()
+        return File.objects.exclude(pk__in=quarantined_file_ids())
 
     class filterset_class(FilterSet):
         id = filters.BaseCSVFilter(
@@ -377,7 +378,7 @@ class FileView(
 
     @transaction.atomic
     def partial_update(self, request, *args, **kwargs):
-        file_obj = self.get_object()
+        file_obj = lock_file_for_report_mutation(self.get_object().pk)
         serializer = FilePatchSerializer(
             instance=file_obj,
             data=request.data,
@@ -387,6 +388,10 @@ class FileView(
         serializer.save()
         ReportView.update_report(file_obj.report_id, serializer.validated_data, file_obj.modified)
         return Response(FileSerializer(file_obj, context={"request": request}).data)
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        super().perform_destroy(lock_file_for_report_mutation(instance.pk))
 
     @extend_schema(
         summary="Get the extractions performed on this File",
@@ -592,19 +597,18 @@ class FileView(
     
     @decorators.action(methods=["PATCH"], detail=True)
     def reprocess(self, request, file_id=None, **kwargs):
-        file_obj = self.get_object()
-        s = ReprocessSingleFileSerializer(data=request.data)
-        s.is_valid(raise_exception=True)
-        if (
-            s.validated_data["skip_extraction"]
-            and not file_obj.txt2stix_data
-        ):
-            raise exceptions.ValidationError(
-                {"error": "Cannot skip extraction on unprocessed file"}
+        with transaction.atomic():
+            file_obj = lock_file_for_report_mutation(self.get_object().pk)
+            s = ReprocessSingleFileSerializer(data=request.data)
+            s.is_valid(raise_exception=True)
+            if s.validated_data["skip_extraction"] and not file_obj.txt2stix_data:
+                raise exceptions.ValidationError(
+                    {"error": "Cannot skip extraction on unprocessed file"}
+                )
+            job = tasks.create_reprocessing_job(
+                [file_obj.id], self._reprocess_options(s.validated_data), dispatch=False,
             )
-        job = tasks.create_reprocessing_job(
-            [file_obj.id], self._reprocess_options(s.validated_data)
-        )
+        tasks.new_task(job)
         return Response(
             JobSerializer(job, context={"request": request}).data,
             status=status.HTTP_201_CREATED,
@@ -641,7 +645,7 @@ class FileView(
         requested_ids = [str(file_id) for file_id in data.get("file_ids", [])]
         existing_ids = {
             str(file_id)
-            for file_id in File.objects.filter(pk__in=requested_ids).values_list(
+            for file_id in self.get_queryset().filter(pk__in=requested_ids).values_list(
                 "pk", flat=True
             )
         }
@@ -653,7 +657,7 @@ class FileView(
                 {"file_ids": [f"Unknown File IDs: {', '.join(missing_ids)}"]}
             )
 
-        files = File.objects.all()
+        files = self.get_queryset()
         if data.get("added_after"):
             files = files.filter(added__gte=data["added_after"])
         if data.get("added_before"):
@@ -859,9 +863,10 @@ class ReportView(viewsets.ViewSet):
 
     @classmethod
     def get_report(cls, report_id, request=None):
-        return ArangoDBHelper(settings.VIEW_NAME, request).get_objects_by_id(
-            cls.fix_report_id(report_id)
-        )
+        report_id = cls.fix_report_id(report_id)
+        if report_id in quarantined_report_ids():
+            raise exceptions.NotFound()
+        return ArangoDBHelper(settings.VIEW_NAME, request).get_objects_by_id(report_id)
 
     @extend_schema(
         responses=ArangoDBHelper.get_paginated_response_schema(),
@@ -1031,6 +1036,49 @@ class ReportView(viewsets.ViewSet):
         return returned == [None]
 
     @classmethod
+    def withdrawal_graph_exists(cls, report_id):
+        helper = ArangoDBHelper(settings.VIEW_NAME, request.Request(HttpRequest()))
+        report_id = cls.fix_report_id(report_id)
+        for suffix in ("edge", "vertex"):
+            collection = f"{settings.ARANGODB_COLLECTION}_{suffix}_collection"
+            if helper.db.has_collection(collection) and list(helper.db.aql.execute(
+                "FOR doc IN @@collection FILTER doc._stixify_report_id == @report_id "
+                "LIMIT 1 RETURN doc._key",
+                bind_vars={"@collection": collection, "report_id": report_id},
+            )):
+                return True
+        return bool(list(helper.db.aql.execute(
+            "FOR doc IN @@view SEARCH doc._stixify_report_id == @report_id "
+            "OPTIONS {waitForSync: true} LIMIT 1 RETURN doc._key",
+            bind_vars={"@view": settings.VIEW_NAME, "report_id": report_id},
+        )))
+
+    @classmethod
+    def withdrawal_graph_is_red(cls, report_id, identity_id):
+        helper = ArangoDBHelper(settings.VIEW_NAME, request.Request(HttpRequest()))
+        marks = TLP_LEVEL_STIX_ID_MAPPING
+        rows = list(helper.db.aql.execute(
+            """
+            FOR doc IN @@view
+            SEARCH doc._stixify_report_id == @report_id
+            OPTIONS {waitForSync: true}
+            FILTER (doc.id == @report_id AND doc.type == "report")
+                OR @public_markings ANY IN (doc.object_marking_refs || [])
+            RETURN {id: doc.id, created_by_ref: doc.created_by_ref, marks: doc.object_marking_refs}
+            """,
+            bind_vars={
+                "@view": settings.VIEW_NAME, "report_id": cls.fix_report_id(report_id),
+                "public_markings": [marks[TLP_Levels.CLEAR], marks[TLP_Levels.GREEN]],
+            },
+        ))
+        return (
+            len(rows) == 1 and rows[0]["id"] == cls.fix_report_id(report_id)
+            and rows[0]["created_by_ref"] == identity_id
+            and marks[TLP_Levels.RED] in (rows[0]["marks"] or [])
+            and not set(rows[0]["marks"]) & {marks[TLP_Levels.CLEAR], marks[TLP_Levels.GREEN]}
+        )
+
+    @classmethod
     def remove_report(cls, report_id, *, imported=False):
         db_service = ArangoDBService(
             settings.ARANGODB_DATABASE,
@@ -1112,10 +1160,11 @@ class ReportView(viewsets.ViewSet):
 
     def get_reports(self, id=None):
         helper = ArangoDBHelper(settings.VIEW_NAME, self.request)
-        filters = []
+        filters = ["FILTER doc.id NOT IN @quarantined_reports"]
         bind_vars = {
             "@collection": helper.collection,
             "type": "report",
+            "quarantined_reports": quarantined_report_ids(),
         }
 
         if q := helper.query_as_array("identity"):
@@ -1207,6 +1256,8 @@ class ReportView(viewsets.ViewSet):
         )
 
     def get_report_objects(self, report_id):
+        if self.fix_report_id(report_id) in quarantined_report_ids():
+            raise exceptions.NotFound()
         helper = ArangoDBHelper(settings.VIEW_NAME, self.request)
 
         types = helper.query.get("types", "")
@@ -1256,6 +1307,8 @@ class ReportView(viewsets.ViewSet):
         url_path="attack-navigator",
     )
     def list_attack_navigators(self, request, report_id=None, **kwargs):
+        if report_id in quarantined_report_ids():
+            raise exceptions.NotFound()
         post_file: File = get_object_or_404(File, pk=report_id[8:])
         layers = (post_file.txt2stix_data or {}).get("navigator_layer") or []
         s = AttackNavigatorSerializer(
@@ -1272,6 +1325,8 @@ class ReportView(viewsets.ViewSet):
     def retrieve_attack_navigators(
         self, request, report_id=None, attack_domain=None, **kwargs
     ):
+        if report_id in quarantined_report_ids():
+            raise exceptions.NotFound()
         post_file: File = get_object_or_404(File, pk=report_id[8:])
         if attack_domain not in ATTACK_DOMAINS:
             raise exceptions.NotFound({"error": "unknown attack domain"})
