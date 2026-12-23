@@ -17,8 +17,8 @@ from rest_framework import decorators, mixins, status, viewsets, serializers
 from rest_framework.response import Response
 from stixify.web.serializers import BaseJobSerializer
 
+from stixify.classifier.evaluation import public_embeddings
 from stixify.classifier.models import Cluster, TopicContinuation, published_topics
-from stixify.classifier.tasks import public_embeddings
 from stixify.worker.topics import build_topic_clusters
 
 from . import autoschema as api_schema

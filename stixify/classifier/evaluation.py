@@ -110,6 +110,14 @@ def completed_original_import(file_ref):
     )
 
 
+def public_embeddings():
+    return DocumentEmbedding.objects.filter(
+        Exists(completed_original_import("file__pk")),
+        embedding__isnull=False, file__tlp_level__in=(TLP_Levels.CLEAR, TLP_Levels.GREEN),
+        file__obstracts_post_id__isnull=True,
+    )
+
+
 def public_input_eligibility(input_ids):
     """Count eligibility discrepancies without exposing report identifiers or text."""
     linked = DocumentEmbedding.objects.filter(file__isnull=False, embedding__isnull=False)

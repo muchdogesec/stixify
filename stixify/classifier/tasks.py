@@ -24,7 +24,7 @@ from .candidates import (
     phrase_vectors, rank_by_shared_phrases, select_candidates,
 )
 from .evaluation import (
-    completed_original_import, public_input_eligibility, reviewed_shortlist_ranks, score_reviewed_pairs,
+    completed_original_import, public_embeddings, public_input_eligibility, reviewed_shortlist_ranks, score_reviewed_pairs,
 )
 from .models import DocumentEmbedding, Cluster, TopicContinuation, published_topics
 
@@ -44,14 +44,6 @@ TOPIC_LABEL_INSTRUCTIONS = (
     "Return two plain-text lines: a label of at most six words, then a description of "
     "at most 30 words. Do not add unsupported details."
 )
-
-
-def public_embeddings():
-    return DocumentEmbedding.objects.filter(
-        Exists(completed_original_import("file__pk")),
-        embedding__isnull=False, file__tlp_level__in=PUBLIC_LEVELS,
-        file__obstracts_post_id__isnull=True,
-    )
 
 
 def _load_reusable_model(model_path):
