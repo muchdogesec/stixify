@@ -207,8 +207,7 @@ def _verified_red_graph(operation, file):
     )
 
 
-@transaction.atomic
-def read_report_withdrawal(operation_id, file_id, *, identity_id, original_sha256, expected_job_id=None):
+def lock_withdrawal_scope(operation_id, file_id, *, identity_id, original_sha256):
     file = File.objects.select_for_update().filter(
         pk=file_id, identity_id=identity_id, original_sha256=original_sha256, tlp_level=TLP_Levels.RED,
     ).first()
@@ -217,7 +216,17 @@ def read_report_withdrawal(operation_id, file_id, *, identity_id, original_sha25
     operation = ReportWithdrawal.objects.select_related("rebuild_job").filter(
         pk=operation_id, file=file, identity_id=identity_id, original_sha256=original_sha256,
     ).first()
-    if operation is None or (expected_job_id is not None and operation.rebuild_job_id != expected_job_id):
+    if operation is None:
+        raise WithdrawalConflict("No withdrawal matched the approved scope")
+    return operation, file
+
+
+@transaction.atomic
+def read_report_withdrawal(operation_id, file_id, *, identity_id, original_sha256, expected_job_id=None):
+    operation, file = lock_withdrawal_scope(
+        operation_id, file_id, identity_id=identity_id, original_sha256=original_sha256,
+    )
+    if expected_job_id is not None and operation.rebuild_job_id != expected_job_id:
         raise WithdrawalConflict("No withdrawal matched the approved scope")
     job = operation.rebuild_job
     return {
