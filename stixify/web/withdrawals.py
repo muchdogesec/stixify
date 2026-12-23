@@ -189,24 +189,53 @@ def start_report_withdrawal_rebuild(operation_id):
     return job
 
 
-@transaction.atomic
-def complete_report_withdrawal(operation_id):
+def _verified_red_graph(operation, file):
     from stixify.web.views import ReportView
 
+    job = operation.rebuild_job
+    return (
+        operation.phase in (ReportWithdrawal.Phase.REBUILDING, ReportWithdrawal.Phase.COMPLETED)
+        and job is not None
+        and job.type == JobType.REPROCESS_FILES
+        and job.state == JobState.COMPLETED
+        and (job.extra or {}).get("withdrawal_operation_id") == str(operation.pk)
+        and (job.extra or {}).get("file_ids") == [str(file.pk)]
+        and file.tlp_level == TLP_Levels.RED
+        and file.identity_id == operation.identity_id
+        and file.original_sha256 == operation.original_sha256
+        and ReportView.withdrawal_graph_is_red(file.report_id, file.identity_id)
+    )
+
+
+@transaction.atomic
+def read_report_withdrawal(operation_id, file_id, *, identity_id, original_sha256, expected_job_id=None):
+    file = File.objects.select_for_update().filter(
+        pk=file_id, identity_id=identity_id, original_sha256=original_sha256, tlp_level=TLP_Levels.RED,
+    ).first()
+    if file is None:
+        raise WithdrawalConflict("No withdrawal matched the approved scope")
+    operation = ReportWithdrawal.objects.select_related("rebuild_job").filter(
+        pk=operation_id, file=file, identity_id=identity_id, original_sha256=original_sha256,
+    ).first()
+    if operation is None or (expected_job_id is not None and operation.rebuild_job_id != expected_job_id):
+        raise WithdrawalConflict("No withdrawal matched the approved scope")
+    job = operation.rebuild_job
+    return {
+        "operation_id": str(operation.pk), "file_id": str(file.pk), "report_id": file.report_id,
+        "identity_id": file.identity_id, "original_sha256": file.original_sha256,
+        "rebuild_job_id": str(job.pk) if job else None, "rebuild_job_state": job.state if job else None,
+        "phase": operation.phase, "tlp_level": file.tlp_level,
+        "graph_verified": _verified_red_graph(operation, file),
+    }
+
+
+@transaction.atomic
+def complete_report_withdrawal(operation_id):
     file_id = ReportWithdrawal.objects.values_list("file_id", flat=True).get(pk=operation_id)
     file = File.objects.select_for_update().get(pk=file_id)
     operation = ReportWithdrawal.objects.select_related("rebuild_job").get(pk=operation_id)
     job = operation.rebuild_job
-    if (
-        operation.phase not in (ReportWithdrawal.Phase.REBUILDING, ReportWithdrawal.Phase.COMPLETED)
-        or not job or job.state != JobState.COMPLETED
-        or (job.extra or {}).get("withdrawal_operation_id") != str(operation.pk)
-        or (job.extra or {}).get("file_ids") != [str(file.pk)]
-        or file.tlp_level != TLP_Levels.RED
-        or file.identity_id != operation.identity_id
-        or file.original_sha256 != operation.original_sha256
-        or not ReportView.withdrawal_graph_is_red(file.report_id, file.identity_id)
-    ):
+    if not _verified_red_graph(operation, file):
         raise WithdrawalConflict("The dedicated rebuild has not produced a verified RED graph")
     if operation.phase != ReportWithdrawal.Phase.COMPLETED:
         operation.phase = ReportWithdrawal.Phase.COMPLETED

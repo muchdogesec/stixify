@@ -133,12 +133,14 @@ def test_dedicated_rebuild_receipt_requires_verified_same_id_graph(public_import
 
 
 @pytest.mark.django_db
-def test_real_graph_readback_fences_quarantine_and_requires_red_marks(public_import, cleanup_report_graph, settings):
+def test_real_graph_readback_fences_quarantine_and_requires_red_marks(
+    public_import, cleanup_report_graph, settings, client,
+):
     from arango.client import ArangoClient
     from rest_framework.exceptions import NotFound
     from stixify.web.views import ReportView
 
-    file, _ = public_import
+    file, import_job = public_import
     cleanup_report_graph(file.report_id)
     db = ArangoClient(hosts=settings.ARANGODB_HOST_URL).db(
         settings.ARANGODB_DATABASE + "_database",
@@ -155,9 +157,55 @@ def test_real_graph_readback_fences_quarantine_and_requires_red_marks(public_imp
         "type": "report", "created_by_ref": file.identity_id,
         "object_marking_refs": [marks[models.TLP_Levels.RED]],
     })
-    begin_report_withdrawal(
+    operation = begin_report_withdrawal(
         uuid4(), file.pk, identity_id=file.identity_id, original_sha256=file.original_sha256,
     )
+    job = models.Job.objects.create(
+        type=models.JobType.REPROCESS_FILES, state=models.JobState.COMPLETED,
+        extra={"withdrawal_operation_id": str(operation.pk), "file_ids": [str(file.pk)]},
+    )
+    operation.phase = models.ReportWithdrawal.Phase.REBUILDING
+    operation.rebuild_job = job
+    operation.save(update_fields=["phase", "rebuild_job"])
+    url = "/internal/report-withdrawal/status/"
+    scope = {
+        "operation_id": str(operation.pk), "file_id": str(file.pk),
+        "identity_id": file.identity_id, "original_sha256": file.original_sha256,
+    }
+    settings.REPORT_WITHDRAWAL_STATUS_SECRET = ""
+    assert client.post(url, scope, content_type="application/json").status_code == 404
+    settings.REPORT_WITHDRAWAL_STATUS_SECRET = "fixture-withdrawal-status"
+    assert client.post(url, scope, content_type="application/json").status_code == 403
+
+    def status(**overrides):
+        return client.post(
+            url, {**scope, **overrides}, content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer fixture-withdrawal-status",
+        )
+
+    for bad_scope in (
+        {"expected_job_id": str(import_job.pk)}, {"file_id": str(uuid4())},
+        {"identity_id": f"identity--{uuid4()}"}, {"original_sha256": "b" * 64},
+    ):
+        assert status(**bad_scope).status_code == 404
+
+    response = status()
+    assert response.status_code == 200
+    assert "no-store" in response.headers["Cache-Control"]
+    assert response.json() == {
+        **scope, "report_id": file.report_id, "rebuild_job_id": str(job.pk),
+        "rebuild_job_state": "completed", "phase": "rebuilding",
+        "tlp_level": "red", "graph_verified": True,
+    }
+    assert status(expected_job_id=str(job.pk)).json() == response.json()
+    operation.refresh_from_db()
+    assert operation.phase == models.ReportWithdrawal.Phase.REBUILDING
+    assert operation.completed_at is None
+    job.extra = {"withdrawal_operation_id": str(uuid4()), "file_ids": [str(file.pk)]}
+    job.save(update_fields=["extra"])
+    assert status(expected_job_id=str(job.pk)).json()["graph_verified"] is False
+    job.extra["withdrawal_operation_id"] = str(operation.pk)
+    job.save(update_fields=["extra"])
     with pytest.raises(NotFound):
         ReportView.get_report(file.report_id)
     assert ReportView.withdrawal_graph_is_red(file.report_id, file.identity_id)
@@ -167,6 +215,8 @@ def test_real_graph_readback_fences_quarantine_and_requires_red_marks(public_imp
         "type": "indicator", "object_marking_refs": [marks[models.TLP_Levels.GREEN]],
     })
     assert not ReportView.withdrawal_graph_is_red(file.report_id, file.identity_id)
+    assert status(expected_job_id=str(job.pk)).json()["graph_verified"] is False
+
 
 
 @pytest.mark.django_db
