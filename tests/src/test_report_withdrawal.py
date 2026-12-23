@@ -243,6 +243,7 @@ def test_generic_graph_detail_preserves_older_independent_copy(
     ):
         vertices.insert({
             "_key": key, "id": object_id, "type": "indicator", "name": name,
+            "_record_md5_hash": uuid4().hex,
             "_stixify_report_id": provenance, "_is_latest": latest,
             "modified": "2026-08-01" if provenance == foreign.report_id else "2026-01-01",
         })
