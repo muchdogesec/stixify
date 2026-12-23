@@ -136,7 +136,7 @@ djangorestframework==3.18.2
     #   drf-spectacular
 docstring-parser==0.17.0
     # via anthropic
-dogesec-commons[stixifier] @ https://github.com/muchdogesec/dogesec_commons/releases/download/1.5.13/dogesec_commons-1.5.13-py3-none-any.whl#sha256=973c3ccb12164af7c9321e0d0fa9842af9ec119a59d13cfafe020a323f9a1082
+dogesec-commons[stixifier]==1.5.14
     # via -r requirements.in
 drf-spectacular==0.29.0
     # via
@@ -564,7 +564,7 @@ soupsieve==4.0
     # via beautifulsoup4
 sqlalchemy[asyncio]==2.0.48
     # via llama-index-core
-sqlparse==0.6.0
+sqlparse==0.6.1
     # via django
 stix2==3.0.2
     # via
@@ -612,7 +612,7 @@ tqdm==4.67.3
     #   transformers
 transformers==4.57.6
     # via llama-index-llms-openai-like
-txt2stix[llms] @ https://github.com/muchdogesec/txt2stix/releases/download/1.8.29/txt2stix-1.8.29-py3-none-any.whl#sha256=c269dcc46c0a44e4a844d91df4ef1219061f44dc85d71400f2e4662d79239412
+txt2stix[llms]==1.8.33
     # via
     #   -r requirements.in
     #   dogesec-commons
