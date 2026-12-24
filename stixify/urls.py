@@ -23,6 +23,7 @@ from stixify.web.topics import TopicView, internal_topic_evidence
 from stixify.web.obstracts import ingest
 from stixify.web import graph_reads
 from stixify.web.withdrawal_status import internal_withdrawal_status
+from stixify.web.withdrawal_private_pdf import internal_withdrawal_pdf
 from .web.views import FileView, JobView, ReportView, SchemaViewCached, HealthCheckView, TasksView
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from django.conf.urls.static import static
@@ -70,6 +71,7 @@ urlpatterns = [
     path("internal/obstracts/import/", ingest),
     path("internal/topics/evidence/", internal_topic_evidence),
     path("internal/report-withdrawal/status/", internal_withdrawal_status),
+    path("internal/report-withdrawal/media/", internal_withdrawal_pdf),
     path(f'api/healthcheck/', include(healthcheck.urls)),
     path(f'api/{API_VERSION}/', include(router.urls)),
     path('admin/', admin.site.urls),

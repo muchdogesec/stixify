@@ -458,3 +458,4 @@ class ReportWithdrawal(models.Model):
     rebuild_job = models.OneToOneField(Job, on_delete=models.SET_NULL, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     completed_at = models.DateTimeField(null=True, editable=False)
+    replacement_manifest = models.JSONField(null=True, editable=False)

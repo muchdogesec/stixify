@@ -114,8 +114,9 @@ def test_operator_command_reports_current_scope_without_storage_names(archive):
 
 
 @pytest.mark.django_db
-def test_stage_exact_replacements_across_local_s3_transport(archive, settings):
+def test_stage_exact_replacements_across_local_s3_transport(archive, settings, client, cleanup_report_graph):
     import os
+    from arango import ArangoClient
     from django.core.files.storage import storages
     from stixify.web.withdrawal_replacement import stage_withdrawal_replacements
     from stixify.web.withdrawals import complete_report_withdrawal
@@ -138,9 +139,30 @@ def test_stage_exact_replacements_across_local_s3_transport(archive, settings):
             },
         },
     }
-    client = storages["withdrawal_private"].connection.meta.client
-    client.create_bucket(Bucket=bucket)
+    s3 = storages["withdrawal_private"].connection.meta.client
+    s3.create_bucket(Bucket=bucket)
 
+    job = models.Job.objects.create(
+        type=models.JobType.REPROCESS_FILES, state=models.JobState.COMPLETED,
+        extra={"withdrawal_operation_id": str(operation.pk), "file_ids": [str(file.pk)]},
+    )
+    operation.phase = models.ReportWithdrawal.Phase.REBUILDING
+    operation.rebuild_job = job
+    operation.save(update_fields=["phase", "rebuild_job"])
+    cleanup_report_graph(file.report_id)
+    db = ArangoClient(hosts=settings.ARANGODB_HOST_URL).db(
+        settings.ARANGODB_DATABASE + "_database",
+        username=settings.ARANGODB_USERNAME, password=settings.ARANGODB_PASSWORD,
+    )
+    edge_collection = f"{settings.ARANGODB_COLLECTION}_edge_collection"
+    if not db.has_collection(edge_collection):
+        db.create_collection(edge_collection, edge=True)
+    db.collection(f"{settings.ARANGODB_COLLECTION}_vertex_collection").insert({
+        "_key": "private-replacement-report", "_record_md5_hash": uuid4().hex,
+        "_stixify_report_id": file.report_id, "id": file.report_id,
+        "type": "report", "created_by_ref": file.identity_id,
+        "object_marking_refs": [models.TLP_LEVEL_STIX_ID_MAPPING[models.TLP_Levels.RED]],
+    })
     references = (file.file.name, file.markdown_file.name, file.pdf_file.name)
     manifest = stage_withdrawal_replacements(operation.pk, file.pk, **scope)
     assert manifest["scope"] == "staged_core_replacements_only"
@@ -151,20 +173,63 @@ def test_stage_exact_replacements_across_local_s3_transport(archive, settings):
     for asset in manifest["assets"]:
         key = f"asset-fixtures/withdrawals/{operation.pk}/{asset['role']}-{asset['key_sha256']}"
         assert sha256(key.encode()).hexdigest() == asset["replacement_key_sha256"]
-        found = client.get_object(Bucket=bucket, Key=key)
+        found = s3.get_object(Bucket=bucket, Key=key)
         with found["Body"] as body:
             assert sha256(body.read()).hexdigest() == asset["sha256"]
         assert found["ContentType"] == content_types[asset["role"]]
 
-    client.put_object(Bucket=bucket, Key=key, Body=b"different bytes")
-    with pytest.raises(WithdrawalConflict, match="bytes do not match"):
-        stage_withdrawal_replacements(operation.pk, file.pk, **scope)
-    with client.get_object(Bucket=bucket, Key=key)["Body"] as body:
+    payload = {"operation_id": str(operation.pk), "file_id": str(file.pk), "expected_job_id": str(job.pk),
+               "role": "pdf", "head": False, **scope}
+    url = "/internal/report-withdrawal/media/"
+    settings.REPORT_WITHDRAWAL_PRIVATE_MEDIA_SECRET = "private-fixture-reader"
+    assert client.post(url, payload, content_type="application/json").status_code == 404
+    settings.REPORT_WITHDRAWAL_PRIVATE_MEDIA_ENABLED = True
+    assert client.post(url, payload, content_type="application/json").status_code == 403
+
+    def read(range_spec=None, **changes):
+        headers = {"HTTP_AUTHORIZATION": "Bearer private-fixture-reader"}
+        if range_spec is not None:
+            headers["HTTP_RANGE"] = range_spec
+        return client.post(url, {**payload, **changes}, content_type="application/json", **headers)
+
+    pdf = b"synthetic PDF"
+    for header, status, data, content_range in (
+        (None, 200, pdf, None),
+        ("bytes=1-3", 206, pdf[1:4], f"bytes 1-3/{len(pdf)}"),
+        ("bytes=-4", 206, pdf[-4:], f"bytes {len(pdf)-4}-{len(pdf)-1}/{len(pdf)}"),
+        ("bytes=99-100", 416, b"", f"bytes */{len(pdf)}"),
+    ):
+        response = read(header)
+        assert response.status_code == status
+        assert response.headers["X-Withdrawal-Operation"] == str(operation.pk)
+        assert response.headers["X-Withdrawal-Job"] == str(job.pk)
+        assert response.headers["X-Withdrawal-Asset"] == "pdf"
+        assert response.headers.get("Content-Range") == content_range
+        assert response.headers["Content-Length"] == str(len(data))
+        if response.streaming:
+            assert b"".join(response.streaming_content) == data
+        else:
+            assert response.content == data
+    file.pdf_file.storage.delete(file.pdf_file.name)
+    response = read(head=True)
+    assert response.status_code == 200 and not response.content
+    assert response.headers["Content-Length"] == str(len(pdf))
+    assert "no-store" in response.headers["Cache-Control"]
+    response = read()
+    assert b"".join(response.streaming_content) == pdf
+    assert read(expected_job_id=str(uuid4())).status_code == 404
+    assert read(original_sha256="b" * 64).status_code == 404
+
+    pdf_asset = next(asset for asset in manifest["assets"] if asset["role"] == "pdf")
+    key = f"asset-fixtures/withdrawals/{operation.pk}/pdf-{pdf_asset['key_sha256']}"
+    s3.put_object(Bucket=bucket, Key=key, Body=b"different bytes")
+    assert read().status_code == 404
+    with s3.get_object(Bucket=bucket, Key=key)["Body"] as body:
         assert body.read() == b"different bytes"
     with pytest.raises(WithdrawalConflict, match="media retirement"):
         complete_report_withdrawal(operation.pk)
     operation.refresh_from_db()
     file.refresh_from_db()
-    assert operation.phase == models.ReportWithdrawal.Phase.QUARANTINED
+    assert operation.phase == models.ReportWithdrawal.Phase.REBUILDING
     assert operation.completed_at is None
     assert references == (file.file.name, file.markdown_file.name, file.pdf_file.name)

@@ -11,7 +11,7 @@ from django.db import transaction
 from storages.backends.s3 import S3Storage
 
 from stixify.web.withdrawal_inventory import verify_core_storage_snapshot
-from stixify.web.withdrawals import WithdrawalConflict, lock_withdrawal_scope
+from stixify.web.withdrawals import WithdrawalConflict, _verified_red_graph, lock_withdrawal_scope
 
 
 def _verify_bytes(stream, asset, copy=None):
@@ -40,15 +40,7 @@ def _destination_exists(client, bucket, key, asset):
     return True
 
 
-@transaction.atomic
-def stage_withdrawal_replacements(operation_id, file_id, *, identity_id, original_sha256):
-    """Copy known bytes to a dedicated destination, leaving references untouched."""
-    operation, file = lock_withdrawal_scope(
-        operation_id, file_id, identity_id=identity_id, original_sha256=original_sha256,
-    )
-    inventory = verify_core_storage_snapshot(
-        operation_id, file_id, identity_id=identity_id, original_sha256=original_sha256,
-    )
+def private_withdrawal_storage(file):
     try:
         destination = storages["withdrawal_private"]
     except InvalidStorageError:
@@ -61,20 +53,59 @@ def stage_withdrawal_replacements(operation_id, file_id, *, identity_id, origina
     ):
         raise WithdrawalConflict("Withdrawal replacements require a separate private destination")
 
+    return destination
+
+
+def withdrawal_replacement_key(destination, operation_id, asset):
+    relative_key = f"withdrawals/{operation_id}/{asset['role']}-{asset['key_sha256']}"
+    return "/".join(filter(None, (destination.location.strip("/"), relative_key)))
+
+
+def withdrawal_storage_digest(storage):
+    endpoint = storage.connection.meta.client.meta.endpoint_url.rstrip("/")
+    return sha256(f"{endpoint}/{storage.bucket_name}".encode()).hexdigest()
+
+
+@transaction.atomic
+def stage_withdrawal_replacements(operation_id, file_id, *, identity_id, original_sha256):
+    """Copy known bytes to a dedicated destination, leaving references untouched."""
+    operation, file = lock_withdrawal_scope(
+        operation_id, file_id, identity_id=identity_id, original_sha256=original_sha256,
+    )
+    inventory = verify_core_storage_snapshot(
+        operation_id, file_id, identity_id=identity_id, original_sha256=original_sha256,
+    )
+    destination = private_withdrawal_storage(file)
+    if not _verified_red_graph(operation, file):
+        raise WithdrawalConflict("A verified RED rebuild is required before staging")
     fields = [file.file, file.markdown_file, file.pdf_file, *(image.file for image in file.images.all())]
     sources = {sha256(f"files/{field.name}".encode()).hexdigest(): field for field in fields if field}
-    replacements = []
+    assets_with_keys = [
+        (asset, withdrawal_replacement_key(destination, operation.pk, asset))
+        for asset in inventory["assets"]
+    ]
+    manifest = {
+        **inventory,
+        "scope": "staged_core_replacements_only",
+        "assets": [
+            {**asset, "replacement_key_sha256": sha256(key.encode()).hexdigest()}
+            for asset, key in assets_with_keys
+        ],
+        "rebuild_job_id": str(operation.rebuild_job_id),
+        "destination_sha256": withdrawal_storage_digest(destination),
+    }
+    if operation.replacement_manifest is not None and operation.replacement_manifest != manifest:
+        raise WithdrawalConflict("The staged inventory differs from the bound replacement manifest")
+
     try:
         client = destination.connection.meta.client
-        for asset in inventory["assets"]:
+        for asset, key in assets_with_keys:
             source = sources[asset["key_sha256"]]
             content_type = {
                 "original": file.mimetype,
                 "pdf": "application/pdf",
                 "markdown": "text/markdown",
             }.get(asset["role"], guess_type(source.name)[0]) or "application/octet-stream"
-            relative_key = f"withdrawals/{operation.pk}/{asset['role']}-{asset['key_sha256']}"
-            key = "/".join(filter(None, (destination.location.strip("/"), relative_key)))
             if not _destination_exists(client, destination.bucket_name, key, asset):
                 with SpooledTemporaryFile(max_size=1024 * 1024) as staged, source.open("rb") as stream:
                     _verify_bytes(stream, asset, staged)
@@ -89,10 +120,12 @@ def stage_withdrawal_replacements(operation_id, file_id, *, identity_id, origina
                             raise
                 if not _destination_exists(client, destination.bucket_name, key, asset):
                     raise WithdrawalConflict("A staged replacement could not be read back")
-            replacements.append({**asset, "replacement_key_sha256": sha256(key.encode()).hexdigest()})
     except WithdrawalConflict:
         raise
     except Exception:
         raise WithdrawalConflict("Could not verify withdrawal replacement storage") from None
 
-    return {**inventory, "scope": "staged_core_replacements_only", "assets": replacements}
+    if operation.replacement_manifest is None:
+        operation.replacement_manifest = manifest
+        operation.save(update_fields=["replacement_manifest"])
+    return manifest
