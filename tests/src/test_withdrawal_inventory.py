@@ -111,3 +111,60 @@ def test_operator_command_reports_current_scope_without_storage_names(archive):
     operation.refresh_from_db()
     assert operation.phase == models.ReportWithdrawal.Phase.QUARANTINED
     assert operation.completed_at is None
+
+
+@pytest.mark.django_db
+def test_stage_exact_replacements_across_local_s3_transport(archive, settings):
+    import os
+    from django.core.files.storage import storages
+    from stixify.web.withdrawal_replacement import stage_withdrawal_replacements
+    from stixify.web.withdrawals import complete_report_withdrawal
+
+    endpoint = os.environ.get("STIXIFY_FIXTURE_S3_URL")
+    if not endpoint:
+        pytest.skip("requires the isolated S3 fixture endpoint")
+
+    file, operation, scope = archive
+    with pytest.raises(WithdrawalConflict, match="storage is unavailable"):
+        stage_withdrawal_replacements(operation.pk, file.pk, **scope)
+    bucket = f"private-withdrawal-{uuid4().hex}"
+    settings.STORAGES = {
+        **settings.STORAGES,
+        "withdrawal_private": {
+            "BACKEND": "storages.backends.s3.S3Storage",
+            "OPTIONS": {
+                "bucket_name": bucket, "endpoint_url": endpoint,
+                "access_key": "fixture", "secret_key": "fixture", "location": "asset-fixtures",
+            },
+        },
+    }
+    client = storages["withdrawal_private"].connection.meta.client
+    client.create_bucket(Bucket=bucket)
+
+    references = (file.file.name, file.markdown_file.name, file.pdf_file.name)
+    manifest = stage_withdrawal_replacements(operation.pk, file.pk, **scope)
+    assert manifest["scope"] == "staged_core_replacements_only"
+    assert len(manifest["assets"]) == 4
+    assert stage_withdrawal_replacements(operation.pk, file.pk, **scope) == manifest
+    content_types = {"original": "application/octet-stream", "pdf": "application/pdf",
+                     "markdown": "text/markdown", "image": "image/png"}
+    for asset in manifest["assets"]:
+        key = f"asset-fixtures/withdrawals/{operation.pk}/{asset['role']}-{asset['key_sha256']}"
+        assert sha256(key.encode()).hexdigest() == asset["replacement_key_sha256"]
+        found = client.get_object(Bucket=bucket, Key=key)
+        with found["Body"] as body:
+            assert sha256(body.read()).hexdigest() == asset["sha256"]
+        assert found["ContentType"] == content_types[asset["role"]]
+
+    client.put_object(Bucket=bucket, Key=key, Body=b"different bytes")
+    with pytest.raises(WithdrawalConflict, match="bytes do not match"):
+        stage_withdrawal_replacements(operation.pk, file.pk, **scope)
+    with client.get_object(Bucket=bucket, Key=key)["Body"] as body:
+        assert body.read() == b"different bytes"
+    with pytest.raises(WithdrawalConflict, match="media retirement"):
+        complete_report_withdrawal(operation.pk)
+    operation.refresh_from_db()
+    file.refresh_from_db()
+    assert operation.phase == models.ReportWithdrawal.Phase.QUARANTINED
+    assert operation.completed_at is None
+    assert references == (file.file.name, file.markdown_file.name, file.pdf_file.name)
