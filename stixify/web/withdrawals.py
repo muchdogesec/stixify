@@ -2,7 +2,6 @@
 from uuid import UUID
 
 from django.db import transaction
-from django.utils import timezone
 
 from stixify.web.models import File, Job, JobState, JobType, ReportWithdrawal, TLP_Levels
 
@@ -238,20 +237,6 @@ def read_report_withdrawal(operation_id, file_id, *, identity_id, original_sha25
     }
 
 
-@transaction.atomic
 def complete_report_withdrawal(operation_id):
-    file_id = ReportWithdrawal.objects.values_list("file_id", flat=True).get(pk=operation_id)
-    file = File.objects.select_for_update().get(pk=file_id)
-    operation = ReportWithdrawal.objects.select_related("rebuild_job").get(pk=operation_id)
-    job = operation.rebuild_job
-    if not _verified_red_graph(operation, file):
-        raise WithdrawalConflict("The dedicated rebuild has not produced a verified RED graph")
-    if operation.phase != ReportWithdrawal.Phase.COMPLETED:
-        operation.phase = ReportWithdrawal.Phase.COMPLETED
-        operation.completed_at = timezone.now()
-        operation.save(update_fields=["phase", "completed_at"])
-    return {
-        "operation_id": str(operation.pk), "file_id": str(file.pk), "report_id": file.report_id,
-        "identity_id": file.identity_id, "original_sha256": file.original_sha256,
-        "rebuild_job_id": str(job.pk), "phase": operation.phase, "tlp_level": file.tlp_level,
-    }
+    """Hold completion until an authenticated media retirement producer exists."""
+    raise WithdrawalConflict("A verified media retirement receipt is required")

@@ -88,7 +88,9 @@ def test_graph_removal_does_not_advance_until_verified(public_import, monkeypatc
 @pytest.mark.django_db
 def test_dedicated_rebuild_receipt_requires_verified_same_id_graph(public_import, monkeypatch):
     from stixify.web.views import ReportView
-    from stixify.web.withdrawals import complete_report_withdrawal, start_report_withdrawal_rebuild
+    from stixify.web.withdrawals import (
+        complete_report_withdrawal, read_report_withdrawal, start_report_withdrawal_rebuild,
+    )
 
     file, _ = public_import
     file.txt2stix_data = {"extractions": []}
@@ -105,24 +107,31 @@ def test_dedicated_rebuild_receipt_requires_verified_same_id_graph(public_import
     assert start_report_withdrawal_rebuild(operation.pk).pk == job.pk
     assert job.extra["file_ids"] == [str(file.pk)]
     assert job.extra["skip_extraction"] is True
-    with pytest.raises(WithdrawalConflict, match="verified RED"):
-        complete_report_withdrawal(operation.pk)
+    scope = {"identity_id": file.identity_id, "original_sha256": file.original_sha256}
+    def read_proof():
+        return read_report_withdrawal(operation.pk, file.pk, expected_job_id=job.pk, **scope)
 
+    assert not read_proof()["graph_verified"]
     job.state = models.JobState.COMPLETED
     job.save(update_fields=["state"])
-    with pytest.raises(WithdrawalConflict, match="verified RED"):
-        monkeypatch.setattr(ReportView, "withdrawal_graph_is_red", lambda *_: False)
-        complete_report_withdrawal(operation.pk)
+    monkeypatch.setattr(ReportView, "withdrawal_graph_is_red", lambda *_: False)
+    assert not read_proof()["graph_verified"]
     monkeypatch.setattr(ReportView, "withdrawal_graph_is_red", lambda *_: True)
-    receipt = complete_report_withdrawal(operation.pk)
-    assert receipt == {
-        "operation_id": str(operation.pk), "file_id": str(file.pk), "report_id": file.report_id,
-        "identity_id": file.identity_id, "original_sha256": file.original_sha256,
-        "rebuild_job_id": str(job.pk), "phase": "completed", "tlp_level": "red",
-    }
-    assert complete_report_withdrawal(operation.pk) == receipt
+    assert read_proof()["graph_verified"]
+    for _ in range(2):
+        with pytest.raises(WithdrawalConflict, match="verified media retirement receipt"):
+            complete_report_withdrawal(operation.pk)
     operation.refresh_from_db()
-    assert operation.completed_at is not None
+    assert operation.phase == models.ReportWithdrawal.Phase.REBUILDING
+    assert operation.completed_at is None
+
+    # Exercise the separate post-completion worker fence using a fixture
+    # representing the eventual terminal state, which cannot be reached here.
+    from django.utils import timezone
+
+    operation.phase = models.ReportWithdrawal.Phase.COMPLETED
+    operation.completed_at = timezone.now()
+    operation.save(update_fields=["phase", "completed_at"])
 
     new_reprocess = models.Job.objects.create(type=models.JobType.REPROCESS_FILES)
     file.refresh_from_db()
