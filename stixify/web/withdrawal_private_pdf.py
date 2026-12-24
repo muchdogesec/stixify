@@ -16,7 +16,8 @@ from django.views.decorators.http import require_POST
 
 from stixify.web.withdrawal_inventory import MAX_BYTES
 from stixify.web.withdrawal_replacement import (
-    _verify_bytes, private_withdrawal_storage, withdrawal_replacement_key, withdrawal_storage_digest,
+    PDF_BLOCK_BYTES, _verify_bytes, private_withdrawal_storage, read_exact_block, valid_etag,
+    withdrawal_replacement_key, withdrawal_storage_digest,
 )
 from stixify.web.withdrawals import WithdrawalConflict, _verified_red_graph, lock_withdrawal_scope
 
@@ -56,7 +57,7 @@ def _interval(range_header, size):
 
 
 @transaction.atomic
-def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, original_sha256, output):
+def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, original_sha256, output, *, head, range_header):
     kwargs = {"identity_id": identity_id, "original_sha256": original_sha256}
     operation, file = lock_withdrawal_scope(operation_id, file_id, **kwargs)
     if operation.rebuild_job_id != expected_job_id or not _verified_red_graph(operation, file):
@@ -83,9 +84,58 @@ def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, origi
         or asset["replacement_key_sha256"] != sha256(key.encode()).hexdigest()
     ):
         raise WithdrawalConflict("The staged PDF storage binding changed")
-    with storage.connection.meta.client.get_object(Bucket=storage.bucket_name, Key=key)["Body"] as body:
-        _verify_bytes(body, asset, output)
-    return asset["size"]
+    size = asset["size"]
+    proof = inventory.get("pdf_object")
+    if not isinstance(proof, dict) or not valid_etag(proof.get("etag")):
+        raise WithdrawalConflict("The staged PDF has no bound object proof")
+    hashes = proof.get("sha256_blocks")
+    if not isinstance(hashes, list) or len(hashes) != (size + PDF_BLOCK_BYTES - 1) // PDF_BLOCK_BYTES:
+        raise WithdrawalConflict("The staged PDF block proof is incomplete")
+
+    client = storage.connection.meta.client
+    params = {"Bucket": storage.bucket_name, "Key": key, "IfMatch": proof["etag"]}
+    interval = _interval(range_header, size)
+    if head or interval is None:
+        response = client.head_object(**params)
+        if (
+            response["ResponseMetadata"].get("HTTPStatusCode") != 200
+            or response.get("ETag") != proof["etag"] or response.get("ContentLength") != size
+        ):
+            raise WithdrawalConflict("The staged PDF metadata changed")
+        return size, 0
+
+    if not range_header:
+        response = client.get_object(**params)
+        with response["Body"] as body:
+            if (
+                response["ResponseMetadata"].get("HTTPStatusCode") != 200
+                or response.get("ETag") != proof["etag"] or response.get("ContentLength") != size
+            ):
+                raise WithdrawalConflict("The staged PDF metadata changed")
+            _verify_bytes(body, asset, output)
+        return size, 0
+
+    start, end = interval
+    first, last = start // PDF_BLOCK_BYTES, end // PDF_BLOCK_BYTES
+    aligned_start = first * PDF_BLOCK_BYTES
+    aligned_end = min(size, (last + 1) * PDF_BLOCK_BYTES) - 1
+    response = client.get_object(**params, Range=f"bytes={aligned_start}-{aligned_end}")
+    with response["Body"] as body:
+        if (
+            response["ResponseMetadata"].get("HTTPStatusCode") != 206
+            or response.get("ETag") != proof["etag"]
+            or response.get("ContentRange") != f"bytes {aligned_start}-{aligned_end}/{size}"
+            or response.get("ContentLength") != aligned_end - aligned_start + 1
+        ):
+            raise WithdrawalConflict("The staged PDF range metadata changed")
+        for index in range(first, last + 1):
+            block = read_exact_block(body, min(PDF_BLOCK_BYTES, size - index * PDF_BLOCK_BYTES))
+            if sha256(block).hexdigest() != hashes[index]:
+                raise WithdrawalConflict("The staged PDF range failed digest verification")
+            output.write(block)
+        if body.read(1):
+            raise WithdrawalConflict("The staged PDF range exceeded its verified length")
+    return size, aligned_start
 
 
 @csrf_exempt
@@ -120,8 +170,12 @@ def internal_withdrawal_pdf(request):
         return HttpResponse(status=400)
 
     output = SpooledTemporaryFile(max_size=1024 * 1024)
+    range_header = request.headers.get("Range")
     try:
-        size = _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, original_sha256, output)
+        size, storage_offset = _read_private_pdf(
+            operation_id, file_id, expected_job_id, identity_id, original_sha256, output,
+            head=head, range_header=range_header,
+        )
     except Exception:
         output.close()
         return HttpResponse(status=404)
@@ -132,7 +186,6 @@ def internal_withdrawal_pdf(request):
         "X-Withdrawal-Asset": "pdf",
         "Accept-Ranges": "bytes",
     }
-    range_header = request.headers.get("Range")
     interval = _interval(range_header, size)
     if interval is None:
         output.close()
@@ -146,6 +199,6 @@ def internal_withdrawal_pdf(request):
         output.close()
         return HttpResponse(headers=headers, content_type="application/pdf")
     return StreamingHttpResponse(
-        _PDFSlice(output, offset, end - offset + 1), status=206 if range_header else 200,
+        _PDFSlice(output, offset - storage_offset, end - offset + 1), status=206 if range_header else 200,
         headers=headers, content_type="application/pdf",
     )

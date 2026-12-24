@@ -114,7 +114,9 @@ def test_operator_command_reports_current_scope_without_storage_names(archive):
 
 
 @pytest.mark.django_db
-def test_stage_exact_replacements_across_local_s3_transport(archive, settings, client, cleanup_report_graph):
+def test_stage_exact_replacements_across_local_s3_transport(
+    archive, settings, client, cleanup_report_graph, monkeypatch,
+):
     import os
     from arango import ArangoClient
     from django.core.files.storage import storages
@@ -219,6 +221,32 @@ def test_stage_exact_replacements_across_local_s3_transport(archive, settings, c
     assert b"".join(response.streaming_content) == pdf
     assert read(expected_job_id=str(uuid4())).status_code == 404
     assert read(original_sha256="b" * 64).status_code == 404
+
+    from io import BytesIO
+    from botocore.client import BaseClient
+
+    sdk_call = BaseClient._make_api_call
+    for problem in ("unexpected_etag", "unexpected_range", "unexpected_length", "corrupt_bytes"):
+        def mutate_response(sdk, operation, parameters):
+            reply = sdk_call(sdk, operation, parameters)
+            if operation == "GetObject" and "Range" in parameters:
+                if problem == "unexpected_etag":
+                    reply["ETag"] = '"unbound"'
+                elif problem == "unexpected_range":
+                    reply["ContentRange"] = "bytes 0-0/1"
+                elif problem == "unexpected_length":
+                    reply["ContentLength"] += 1
+                else:
+                    with reply["Body"] as body:
+                        content = body.read()
+                    reply["Body"] = BytesIO(bytes([content[0] ^ 1]) + content[1:])
+            return reply
+
+        with monkeypatch.context() as transport:
+            transport.setattr(BaseClient, "_make_api_call", mutate_response)
+            denial = read("bytes=1-3")
+            assert denial.status_code == 404
+            assert denial.content == b""
 
     pdf_asset = next(asset for asset in manifest["assets"] if asset["role"] == "pdf")
     key = f"asset-fixtures/withdrawals/{operation.pk}/pdf-{pdf_asset['key_sha256']}"

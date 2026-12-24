@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from mimetypes import guess_type
+import re
 from tempfile import SpooledTemporaryFile
 
 from botocore.exceptions import ClientError
@@ -12,6 +13,25 @@ from storages.backends.s3 import S3Storage
 
 from stixify.web.withdrawal_inventory import verify_core_storage_snapshot
 from stixify.web.withdrawals import WithdrawalConflict, _verified_red_graph, lock_withdrawal_scope
+
+
+PDF_BLOCK_BYTES = 64 * 1024
+
+
+def read_exact_block(stream, length):
+    block = bytearray()
+    while len(block) < length:
+        data = stream.read(length - len(block))
+        if not data:
+            break
+        block.extend(data)
+    if len(block) != length:
+        raise WithdrawalConflict("Private PDF returned an incomplete block")
+    return block
+
+
+def valid_etag(etag):
+    return isinstance(etag, str) and bool(re.fullmatch(r'"[^"\x00-\x20\x7f]{1,128}"', etag))
 
 
 def _verify_bytes(stream, asset, copy=None):
@@ -28,16 +48,29 @@ def _verify_bytes(stream, asset, copy=None):
         raise WithdrawalConflict("Replacement bytes do not match the withdrawal inventory")
 
 
-def _destination_exists(client, bucket, key, asset):
+def _destination_proof(client, bucket, key, asset, *, bind_pdf):
     try:
         response = client.get_object(Bucket=bucket, Key=key)
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") in {"NoSuchKey", "NotFound"}:
-            return False
+            return None
         raise
     with response["Body"] as stream:
-        _verify_bytes(stream, asset)
-    return True
+        if not bind_pdf:
+            _verify_bytes(stream, asset)
+            return {}
+        etag = response.get("ETag")
+        if not valid_etag(etag) or response.get("ContentLength") != asset["size"]:
+            raise WithdrawalConflict("Private PDF is missing exact representation metadata")
+        full = sha256()
+        hashes = []
+        for offset in range(0, asset["size"], PDF_BLOCK_BYTES):
+            block = read_exact_block(stream, min(PDF_BLOCK_BYTES, asset["size"] - offset))
+            hashes.append(sha256(block).hexdigest())
+            full.update(block)
+        if stream.read(1) or full.hexdigest() != asset["sha256"]:
+            raise WithdrawalConflict("Replacement bytes do not match the withdrawal inventory")
+    return {"etag": etag, "sha256_blocks": hashes}
 
 
 def private_withdrawal_storage(file):
@@ -94,9 +127,12 @@ def stage_withdrawal_replacements(operation_id, file_id, *, identity_id, origina
         "rebuild_job_id": str(operation.rebuild_job_id),
         "destination_sha256": withdrawal_storage_digest(destination),
     }
-    if operation.replacement_manifest is not None and operation.replacement_manifest != manifest:
+    bound = operation.replacement_manifest
+    bound_pdf = bound.get("pdf_object") if bound is not None else None
+    if bound is not None and {key: val for key, val in bound.items() if key != "pdf_object"} != manifest:
         raise WithdrawalConflict("The staged inventory differs from the bound replacement manifest")
 
+    pdf_role = "original" if inventory["pdf_served_from_original"] else "pdf"
     try:
         client = destination.connection.meta.client
         for asset, key in assets_with_keys:
@@ -106,7 +142,11 @@ def stage_withdrawal_replacements(operation_id, file_id, *, identity_id, origina
                 "pdf": "application/pdf",
                 "markdown": "text/markdown",
             }.get(asset["role"], guess_type(source.name)[0]) or "application/octet-stream"
-            if not _destination_exists(client, destination.bucket_name, key, asset):
+            bind_pdf = asset["role"] == pdf_role
+            proof = _destination_proof(client, destination.bucket_name, key, asset, bind_pdf=bind_pdf)
+            if proof is None:
+                if bound is not None:
+                    raise WithdrawalConflict("A bound replacement is unavailable")
                 with SpooledTemporaryFile(max_size=1024 * 1024) as staged, source.open("rb") as stream:
                     _verify_bytes(stream, asset, staged)
                     staged.seek(0)
@@ -118,8 +158,13 @@ def stage_withdrawal_replacements(operation_id, file_id, *, identity_id, origina
                     except ClientError as error:
                         if error.response.get("Error", {}).get("Code") != "PreconditionFailed":
                             raise
-                if not _destination_exists(client, destination.bucket_name, key, asset):
+                proof = _destination_proof(client, destination.bucket_name, key, asset, bind_pdf=bind_pdf)
+                if proof is None:
                     raise WithdrawalConflict("A staged replacement could not be read back")
+            if bind_pdf:
+                if bound is not None and bound_pdf != proof:
+                    raise WithdrawalConflict("The bound private PDF changed")
+                manifest["pdf_object"] = proof
     except WithdrawalConflict:
         raise
     except Exception:
