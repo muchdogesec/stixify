@@ -29,6 +29,8 @@ class RetirementObservation:
     provider_epoch_sha256: str
     provider_route_evidence_sha256: str
     legacy_inventory_sha256: str
+    hosted_inventory_sha256: str
+    hosted_alias_coverage_sha256: str
     owner_access_evidence_sha256: str
     verifier_revision: str
     preflight_at: datetime
@@ -50,6 +52,7 @@ def _validate(observation):
     for value in (
         observation.original_sha256, observation.manifest_sha256, observation.provider_epoch_sha256,
         observation.provider_route_evidence_sha256, observation.legacy_inventory_sha256,
+        observation.hosted_inventory_sha256, observation.hosted_alias_coverage_sha256,
         observation.owner_access_evidence_sha256,
     ):
         if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
@@ -106,6 +109,8 @@ def _record_retirement_observation(observation):
         "provider_epoch_sha256": observation.provider_epoch_sha256,
         "provider_route_evidence_sha256": observation.provider_route_evidence_sha256,
         "legacy_inventory_sha256": observation.legacy_inventory_sha256,
+        "hosted_inventory_sha256": observation.hosted_inventory_sha256,
+        "hosted_alias_coverage_sha256": observation.hosted_alias_coverage_sha256,
         "owner_access_evidence_sha256": observation.owner_access_evidence_sha256,
         "verifier_revision": observation.verifier_revision,
         "preflight_at": observation.preflight_at.astimezone(UTC).isoformat(),
@@ -120,3 +125,94 @@ def _record_retirement_observation(observation):
     elif operation.retirement_receipt != receipt:
         raise WithdrawalConflict("Retirement evidence differs from the recorded receipt")
     return digest
+
+
+def _provider_observation_is_authoritative(operation, receipt):
+    """Require independently authenticated provider provenance before production use."""
+    return False
+
+
+def _check_replacement_storage(operation, file, manifest):
+    from stixify.web.withdrawal_replacement import (
+        _destination_proof, private_withdrawal_storage, withdrawal_replacement_key, withdrawal_storage_digest,
+    )
+
+    try:
+        storage = private_withdrawal_storage(file)
+        if withdrawal_storage_digest(storage) != manifest["destination_sha256"]:
+            raise WithdrawalConflict("The retirement storage binding changed")
+        client = storage.connection.meta.client
+        pdf_role = "original" if manifest["pdf_served_from_original"] else "pdf"
+        for asset in manifest["assets"]:
+            key = withdrawal_replacement_key(storage, operation.pk, asset)
+            if sha256(key.encode()).hexdigest() != asset["replacement_key_sha256"]:
+                raise WithdrawalConflict("The retirement asset binding changed")
+            bind_pdf = asset["role"] == pdf_role
+            proof = _destination_proof(client, storage.bucket_name, key, asset, bind_pdf=bind_pdf)
+            if proof is None or (bind_pdf and proof != manifest["pdf_object"]):
+                raise WithdrawalConflict("A staged retirement asset is unavailable or changed")
+    except WithdrawalConflict:
+        raise
+    except Exception:
+        raise WithdrawalConflict("Could not verify the staged retirement assets") from None
+
+
+@transaction.atomic
+def _finalize_retirement(
+    operation_id, file_id, *, identity_id, original_sha256, rebuild_job_id, receipt_sha256,
+):
+    """Prepare the terminal transition without exposing a production entrypoint."""
+    from django.utils.dateparse import parse_datetime
+    from stixify.web.models import Job
+
+    operation, file = lock_withdrawal_scope(
+        operation_id, file_id, identity_id=identity_id, original_sha256=original_sha256,
+    )
+    operation = ReportWithdrawal.objects.select_for_update().get(pk=operation.pk)
+    receipt = operation.retirement_receipt
+    manifest = operation.replacement_manifest
+    scope = {
+        "operation_id": str(operation.pk),
+        "file_id": str(file.pk),
+        "report_id": file.report_id,
+        "identity_id": file.identity_id,
+        "original_sha256": file.original_sha256,
+        "rebuild_job_id": str(rebuild_job_id),
+    }
+    if (
+        not isinstance(rebuild_job_id, UUID)
+        or operation.rebuild_job_id != rebuild_job_id
+        or not isinstance(receipt, dict)
+        or not isinstance(manifest, dict)
+        or not manifest.get("assets")
+        or manifest.get("scope") != "staged_core_replacements_only"
+        or any(receipt.get(key) != value or manifest.get(key) != value for key, value in scope.items())
+        or receipt.get("publication_generation") != str(operation.pk)
+        or receipt.get("protocol") != "provider-retirement-v1"
+        or receipt.get("sha256") != receipt_sha256
+        or canonical_digest({key: value for key, value in receipt.items() if key != "sha256"}) != receipt_sha256
+        or canonical_digest(manifest) != receipt.get("manifest_sha256")
+        or not all(re.fullmatch(r"[0-9a-f]{64}", str(receipt.get(key, ""))) for key in (
+            "hosted_inventory_sha256", "hosted_alias_coverage_sha256",
+        ))
+        or not _provider_observation_is_authoritative(operation, receipt)
+    ):
+        raise WithdrawalConflict("No authoritative retirement receipt matched the scope")
+
+    completed = operation.phase == ReportWithdrawal.Phase.COMPLETED
+    if not completed and operation.phase != ReportWithdrawal.Phase.REBUILDING:
+        raise WithdrawalConflict("The withdrawal is not ready for completion")
+    if completed != (operation.completed_at is not None):
+        raise WithdrawalConflict("The withdrawal completion state is inconsistent")
+    verified_at = parse_datetime(receipt["verified_at"])
+    if not verified_at or not timezone.is_aware(verified_at) or not operation.created_at <= verified_at <= timezone.now():
+        raise WithdrawalConflict("The retirement observation time cannot authorize completion")
+    operation.rebuild_job = Job.objects.select_for_update().filter(pk=rebuild_job_id).first()
+    if not _verified_red_graph(operation, file):
+        raise WithdrawalConflict("A verified RED rebuild is required before completion")
+    _check_replacement_storage(operation, file, manifest)
+    if not completed:
+        operation.phase = ReportWithdrawal.Phase.COMPLETED
+        operation.completed_at = timezone.now()
+        operation.save(update_fields=["phase", "completed_at"])
+    return receipt_sha256

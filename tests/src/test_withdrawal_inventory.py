@@ -296,9 +296,10 @@ def test_stage_exact_replacements_across_local_s3_transport(
             assert denial.content == b""
 
     from dataclasses import replace
+    from django.db import transaction
     from django.utils import timezone
     from stixify.web.withdrawal_retirement import (
-        RetirementObservation, _record_retirement_observation, canonical_digest,
+        RetirementObservation, _finalize_retirement, _record_retirement_observation, canonical_digest,
     )
 
     now = timezone.now()
@@ -308,6 +309,7 @@ def test_stage_exact_replacements_across_local_s3_transport(
         manifest_sha256=canonical_digest(manifest),
         provider_epoch_sha256="a" * 64, provider_route_evidence_sha256="b" * 64,
         legacy_inventory_sha256="c" * 64, owner_access_evidence_sha256="d" * 64,
+        hosted_inventory_sha256="1" * 64, hosted_alias_coverage_sha256="2" * 64,
         verifier_revision="e" * 40, preflight_at=now, writer_cutoff_at=now, verified_at=now,
     )
     for invalid in (
@@ -325,9 +327,38 @@ def test_stage_exact_replacements_across_local_s3_transport(
     operation.refresh_from_db()
     receipt = operation.retirement_receipt
     assert receipt["publication_generation"] == str(operation.pk)
+    assert receipt["hosted_inventory_sha256"] == observation.hosted_inventory_sha256
+    assert receipt["hosted_alias_coverage_sha256"] == observation.hosted_alias_coverage_sha256
     assert receipt["sha256"] == canonical_digest({key: value for key, value in receipt.items() if key != "sha256"})
     assert receipt["sha256"] == receipt_digest
     assert operation.phase == models.ReportWithdrawal.Phase.REBUILDING
+
+    finalize_args = {**scope, "rebuild_job_id": job.pk, "receipt_sha256": receipt_digest}
+    with pytest.raises(WithdrawalConflict, match="No authoritative"):
+        _finalize_retirement(operation.pk, file.pk, **finalize_args)
+    with monkeypatch.context() as fixture_verifier:
+        fixture_verifier.setattr(
+            "stixify.web.withdrawal_retirement._provider_observation_is_authoritative",
+            lambda current, stored: current.pk == operation.pk and stored == receipt,
+        )
+        with pytest.raises(WithdrawalConflict, match="No authoritative"):
+            _finalize_retirement(operation.pk, file.pk, **{**finalize_args, "receipt_sha256": "0" * 64})
+        with transaction.atomic():
+            operation.replacement_manifest = {**manifest, "destination_sha256": "0" * 64}
+            operation.save(update_fields=["replacement_manifest"])
+            with pytest.raises(WithdrawalConflict, match="No authoritative"):
+                _finalize_retirement(operation.pk, file.pk, **finalize_args)
+            operation.replacement_manifest = manifest
+            operation.save(update_fields=["replacement_manifest"])
+            assert _finalize_retirement(operation.pk, file.pk, **finalize_args) == receipt_digest
+            operation.refresh_from_db()
+            assert operation.phase == models.ReportWithdrawal.Phase.COMPLETED
+            completed_at = operation.completed_at
+            assert completed_at is not None
+            assert _finalize_retirement(operation.pk, file.pk, **finalize_args) == receipt_digest
+            operation.refresh_from_db()
+            assert operation.completed_at == completed_at
+            transaction.set_rollback(True)
 
     pdf_asset = next(asset for asset in manifest["assets"] if asset["role"] == "pdf")
     key = f"asset-fixtures/withdrawals/{operation.pk}/pdf-{pdf_asset['key_sha256']}"
