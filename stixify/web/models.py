@@ -459,3 +459,4 @@ class ReportWithdrawal(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     completed_at = models.DateTimeField(null=True, editable=False)
     replacement_manifest = models.JSONField(null=True, editable=False)
+    retirement_receipt = models.JSONField(null=True, editable=False)
