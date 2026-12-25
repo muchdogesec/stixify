@@ -1,5 +1,5 @@
 from hashlib import sha256
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from django.core.files.base import ContentFile
@@ -294,6 +294,40 @@ def test_stage_exact_replacements_across_local_s3_transport(
             denial = read("bytes=1-3")
             assert denial.status_code == 404
             assert denial.content == b""
+
+    from dataclasses import replace
+    from django.utils import timezone
+    from stixify.web.withdrawal_retirement import (
+        RetirementObservation, _record_retirement_observation, canonical_digest,
+    )
+
+    now = timezone.now()
+    observation = RetirementObservation(
+        operation_id=operation.pk, file_id=UUID(str(file.pk)), identity_id=file.identity_id,
+        original_sha256=file.original_sha256, rebuild_job_id=job.pk,
+        manifest_sha256=canonical_digest(manifest),
+        provider_epoch_sha256="a" * 64, provider_route_evidence_sha256="b" * 64,
+        legacy_inventory_sha256="c" * 64, owner_access_evidence_sha256="d" * 64,
+        verifier_revision="e" * 40, preflight_at=now, writer_cutoff_at=now, verified_at=now,
+    )
+    for invalid in (
+        {}, replace(observation, operation_id=uuid4()), replace(observation, rebuild_job_id=uuid4()),
+        replace(observation, manifest_sha256="0" * 64), replace(observation, preflight_at=now.replace(tzinfo=None)),
+    ):
+        with pytest.raises(WithdrawalConflict):
+            _record_retirement_observation(invalid)
+    operation.refresh_from_db()
+    assert operation.retirement_receipt is None
+    receipt_digest = _record_retirement_observation(observation)
+    assert _record_retirement_observation(observation) == receipt_digest
+    with pytest.raises(WithdrawalConflict, match="recorded receipt"):
+        _record_retirement_observation(replace(observation, provider_epoch_sha256="f" * 64))
+    operation.refresh_from_db()
+    receipt = operation.retirement_receipt
+    assert receipt["publication_generation"] == str(operation.pk)
+    assert receipt["sha256"] == canonical_digest({key: value for key, value in receipt.items() if key != "sha256"})
+    assert receipt["sha256"] == receipt_digest
+    assert operation.phase == models.ReportWithdrawal.Phase.REBUILDING
 
     pdf_asset = next(asset for asset in manifest["assets"] if asset["role"] == "pdf")
     key = f"asset-fixtures/withdrawals/{operation.pk}/pdf-{pdf_asset['key_sha256']}"
