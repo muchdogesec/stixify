@@ -57,7 +57,7 @@ def _interval(range_header, size):
 
 
 @transaction.atomic
-def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, original_sha256, output, *, head, range_header):
+def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, original_sha256, output, *, head, range_header, media_role):
     kwargs = {"identity_id": identity_id, "original_sha256": original_sha256}
     operation, file = lock_withdrawal_scope(operation_id, file_id, **kwargs)
     if operation.rebuild_job_id != expected_job_id or not _verified_red_graph(operation, file):
@@ -71,7 +71,7 @@ def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, origi
     }
     if not isinstance(inventory, dict) or any(inventory.get(key) != value for key, value in expected.items()):
         raise WithdrawalConflict("No bound replacement inventory is available")
-    role = "original" if inventory["pdf_served_from_original"] else "pdf"
+    role = "original" if media_role == "original" or inventory["pdf_served_from_original"] else "pdf"
     asset = next((asset for asset in inventory["assets"] if asset["role"] == role), None)
     if asset is None or type(asset["size"]) is not int or not 1 <= asset["size"] <= MAX_BYTES:
         raise WithdrawalConflict("No scoped PDF is available")
@@ -85,6 +85,19 @@ def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, origi
     ):
         raise WithdrawalConflict("The staged PDF storage binding changed")
     size = asset["size"]
+    if media_role == "original":
+        # Attachment responses verify the entire immutable staged source
+        # before serving bytes. Originals do not support partial requests.
+        response = storage.connection.meta.client.get_object(Bucket=storage.bucket_name, Key=key)
+        with response["Body"] as body:
+            if (
+                response["ResponseMetadata"].get("HTTPStatusCode") != 200
+                or response.get("ContentLength") != size
+            ):
+                raise WithdrawalConflict("The staged original metadata changed")
+            _verify_bytes(body, asset, output)
+        return size, 0
+
     proof = inventory.get("pdf_object")
     if not isinstance(proof, dict) or not valid_etag(proof.get("etag")):
         raise WithdrawalConflict("The staged PDF has no bound object proof")
@@ -158,10 +171,12 @@ def internal_withdrawal_pdf(request):
         identity_id = payload["identity_id"]
         original_sha256 = payload["original_sha256"]
         head = payload["head"]
+        role = payload["role"]
         if (
             identity_id != f'identity--{UUID(identity_id.removeprefix("identity--"))}'
             or not re.fullmatch(r"[0-9a-f]{64}", original_sha256)
-            or payload["role"] != "pdf"
+            or role not in ("pdf", "original")
+            or (role == "original" and request.headers.get("Range"))
             or type(head) is not bool
             or (head and request.headers.get("Range"))
         ):
@@ -174,7 +189,7 @@ def internal_withdrawal_pdf(request):
     try:
         size, storage_offset = _read_private_pdf(
             operation_id, file_id, expected_job_id, identity_id, original_sha256, output,
-            head=head, range_header=range_header,
+            head=head, range_header=range_header, media_role=role,
         )
     except Exception:
         output.close()
@@ -183,22 +198,27 @@ def internal_withdrawal_pdf(request):
     headers = {
         "X-Withdrawal-Operation": str(operation_id),
         "X-Withdrawal-Job": str(expected_job_id),
-        "X-Withdrawal-Asset": "pdf",
-        "Accept-Ranges": "bytes",
+        "X-Withdrawal-Asset": role,
     }
+    content_type = "application/pdf" if role == "pdf" else "application/octet-stream"
+    if role == "pdf":
+        headers["Accept-Ranges"] = "bytes"
+    else:
+        headers["Content-Disposition"] = 'attachment; filename="original"'
+        headers["X-Content-Type-Options"] = "nosniff"
     interval = _interval(range_header, size)
     if interval is None:
         output.close()
         headers.update({"Content-Range": f"bytes */{size}", "Content-Length": "0"})
-        return HttpResponse(status=416, headers=headers, content_type="application/pdf")
+        return HttpResponse(status=416, headers=headers, content_type=content_type)
     offset, end = interval
     headers["Content-Length"] = str(end - offset + 1)
     if range_header:
         headers["Content-Range"] = f"bytes {offset}-{end}/{size}"
     if head:
         output.close()
-        return HttpResponse(headers=headers, content_type="application/pdf")
+        return HttpResponse(headers=headers, content_type=content_type)
     return StreamingHttpResponse(
         _PDFSlice(output, offset - storage_offset, end - offset + 1), status=206 if range_header else 200,
-        headers=headers, content_type="application/pdf",
+        headers=headers, content_type=content_type,
     )

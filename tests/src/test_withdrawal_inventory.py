@@ -222,6 +222,20 @@ def test_stage_exact_replacements_across_local_s3_transport(
     assert read(expected_job_id=str(uuid4())).status_code == 404
     assert read(original_sha256="b" * 64).status_code == 404
 
+    file.file.storage.delete(file.file.name)
+    response = read(role="original")
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == "application/octet-stream"
+    assert response.headers["Content-Disposition"] == 'attachment; filename="original"'
+    assert response.headers["X-Withdrawal-Asset"] == "original"
+    assert b"".join(response.streaming_content) == b"exact original bytes"
+    head = read(role="original", head=True)
+    assert head.status_code == 200 and head.content == b""
+    assert head.headers["Content-Length"] == str(len(b"exact original bytes"))
+    assert read("bytes=0-1", role="original").status_code == 400
+    assert read(role="markdown").status_code == 400
+
+
     from io import BytesIO
     from botocore.client import BaseClient
 
