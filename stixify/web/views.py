@@ -21,7 +21,7 @@ from rest_framework import (
 )
 from django.http import FileResponse, HttpRequest, HttpResponseNotFound
 from django.utils.text import slugify
-from dogesec_commons.objects.helpers import OBJECT_TYPES
+from dogesec_commons.objects.helpers import OBJECT_TYPES, TLP_VISIBLE_TO_ALL
 from django.db.models import F, Value, CharField, Func, Q, Exists, OuterRef
 
 from stixify.classifier.models import Cluster, DocumentEmbedding
@@ -1085,7 +1085,7 @@ class ReportView(viewsets.ViewSet):
             """,
             bind_vars={
                 "@view": settings.VIEW_NAME, "report_id": cls.fix_report_id(report_id),
-                "snapshot": snapshot, "public_markings": [marks[TLP_Levels.CLEAR], marks[TLP_Levels.GREEN]],
+                "snapshot": snapshot, "public_markings": list(TLP_VISIBLE_TO_ALL),
             },
         ))
         if len(rows) != 1:
@@ -1099,7 +1099,7 @@ class ReportView(viewsets.ViewSet):
             or not isinstance(markings, list)
             or not all(isinstance(mark, str) for mark in markings)
             or marks[TLP_Levels.RED] not in markings
-            or {marks[TLP_Levels.CLEAR], marks[TLP_Levels.GREEN]}.intersection(markings)
+            or not set(TLP_VISIBLE_TO_ALL).isdisjoint(markings)
         ):
             return None
         return report

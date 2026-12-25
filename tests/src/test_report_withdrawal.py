@@ -161,7 +161,7 @@ def test_real_graph_readback_fences_quarantine_and_requires_red_marks(
     vertices = db.collection(f"{settings.ARANGODB_COLLECTION}_vertex_collection")
     marks = models.TLP_LEVEL_STIX_ID_MAPPING
     vertices.insert({
-        "_key": "withdrawal-report-test",
+        "_key": "withdrawal-report-test", "_record_md5_hash": uuid4().hex,
         "_stixify_report_id": file.report_id, "id": file.report_id,
         "type": "report", "created_by_ref": file.identity_id,
         "object_marking_refs": [marks[models.TLP_Levels.RED]],
@@ -218,13 +218,21 @@ def test_real_graph_readback_fences_quarantine_and_requires_red_marks(
     with pytest.raises(NotFound):
         ReportView.get_report(file.report_id)
     assert ReportView.withdrawal_graph_is_red(file.report_id, file.identity_id)
-    vertices.insert({
-        "_key": "withdrawal-public-child-test",
-        "_stixify_report_id": file.report_id, "id": f"indicator--{uuid4()}",
-        "type": "indicator", "object_marking_refs": [marks[models.TLP_Levels.GREEN]],
-    })
-    assert not ReportView.withdrawal_graph_is_red(file.report_id, file.identity_id)
-    assert status(expected_job_id=str(job.pk)).json()["graph_verified"] is False
+    for public_marking in (
+        marks[models.TLP_Levels.CLEAR], marks[models.TLP_Levels.GREEN],
+        "marking-definition--613f2e26-407d-48c7-9eca-b8e91df99dc9",  # TLPv1 WHITE
+        "marking-definition--34098fce-860f-48ae-8e50-ebd3cc5e41da",  # TLPv1 GREEN
+    ):
+        vertices.insert({
+            "_key": "withdrawal-public-child-test", "_record_md5_hash": uuid4().hex,
+            "_stixify_report_id": file.report_id, "id": f"indicator--{uuid4()}",
+            "type": "indicator", "object_marking_refs": [public_marking],
+        })
+        assert not ReportView.withdrawal_graph_is_red(file.report_id, file.identity_id)
+        assert ReportView.withdrawal_red_report_snapshot(file.report_id, file.identity_id) is None
+        assert status(expected_job_id=str(job.pk)).json()["graph_verified"] is False
+        vertices.delete("withdrawal-public-child-test")
+        assert ReportView.withdrawal_graph_is_red(file.report_id, file.identity_id)
 
 
 
