@@ -165,6 +165,25 @@ def test_stage_exact_replacements_across_local_s3_transport(
         "type": "report", "created_by_ref": file.identity_id,
         "object_marking_refs": [models.TLP_LEVEL_STIX_ID_MAPPING[models.TLP_Levels.RED]],
     })
+    from io import BytesIO
+    from PIL import Image
+
+    png = BytesIO()
+    Image.new("RGB", (1, 1)).save(png, format="PNG")
+    png_bytes = png.getvalue()
+    image = file.images.get()
+    image.file.storage.delete(image.file.name)
+    image.file.save("picture.png", ContentFile(png_bytes))
+    file.markdown_file.storage.delete(file.markdown_file.name)
+    file.markdown_file.save("markdown.md", ContentFile(
+        b"# Source\n\n![Retain](picture.png)\n\n"
+        b"![Remote](https://unrelated.test/image.png) [old][signed]\n\n"
+        b"<script>bad()</script>\n\n"
+        b"`https://old.test/object?X-Amz-Signature=secret`\n\n"
+        b"[signed]: https://old.test/object?X-Amz-Signature=secret\n"
+    ), save=False)
+    file.save(update_fields=["markdown_file"])
+
     references = (file.file.name, file.markdown_file.name, file.pdf_file.name)
     manifest = stage_withdrawal_replacements(operation.pk, file.pk, **scope)
     assert manifest["scope"] == "staged_core_replacements_only"
@@ -233,7 +252,21 @@ def test_stage_exact_replacements_across_local_s3_transport(
     assert head.status_code == 200 and head.content == b""
     assert head.headers["Content-Length"] == str(len(b"exact original bytes"))
     assert read("bytes=0-1", role="original").status_code == 400
-    assert read(role="markdown").status_code == 400
+    file.markdown_file.storage.delete(file.markdown_file.name)
+    image.file.storage.delete(image.file.name)
+    asset_id = next(item["key_sha256"] for item in manifest["assets"] if item["role"] == "image")
+    response = read(role="markdown")
+    assert response.status_code == 200
+    markdown = b"".join(response.streaming_content).decode()
+    assert f"../withdrawal-image/{operation.pk}/{asset_id}/" in markdown
+    assert "Source" in markdown and "Image omitted" in markdown
+    assert all(value not in markdown for value in ("https://", "secret", "<script>", "[signed]:"))
+    reply = read(role="image", asset_id=asset_id)
+    assert reply.status_code == 200
+    assert reply.headers["Content-Type"] == "image/png"
+    assert reply.headers["X-Withdrawal-Asset-Key"] == asset_id
+    assert b"".join(reply.streaming_content) == png_bytes
+    assert read(role="image", asset_id="d" * 64).status_code == 404
 
 
     from io import BytesIO

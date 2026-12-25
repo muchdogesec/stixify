@@ -7,6 +7,7 @@ from secrets import compare_digest
 from tempfile import SpooledTemporaryFile
 from uuid import UUID
 
+from PIL import Image
 from django.conf import settings
 from django.db import transaction
 from django.http import HttpResponse, StreamingHttpResponse
@@ -15,6 +16,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from stixify.web.withdrawal_inventory import MAX_BYTES
+from stixify.web.withdrawal_markdown import private_markdown
 from stixify.web.withdrawal_replacement import (
     PDF_BLOCK_BYTES, _verify_bytes, private_withdrawal_storage, read_exact_block, valid_etag,
     withdrawal_replacement_key, withdrawal_storage_digest,
@@ -57,7 +59,7 @@ def _interval(range_header, size):
 
 
 @transaction.atomic
-def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, original_sha256, output, *, head, range_header, media_role):
+def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, original_sha256, output, *, head, range_header, media_role, asset_id):
     kwargs = {"identity_id": identity_id, "original_sha256": original_sha256}
     operation, file = lock_withdrawal_scope(operation_id, file_id, **kwargs)
     if operation.rebuild_job_id != expected_job_id or not _verified_red_graph(operation, file):
@@ -71,8 +73,11 @@ def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, origi
     }
     if not isinstance(inventory, dict) or any(inventory.get(key) != value for key, value in expected.items()):
         raise WithdrawalConflict("No bound replacement inventory is available")
-    role = "original" if media_role == "original" or inventory["pdf_served_from_original"] else "pdf"
-    asset = next((asset for asset in inventory["assets"] if asset["role"] == role), None)
+    role = "original" if media_role == "pdf" and inventory["pdf_served_from_original"] else media_role
+    asset = next((
+        asset for asset in inventory["assets"]
+        if asset["role"] == role and (role != "image" or asset["key_sha256"] == asset_id)
+    ), None)
     if asset is None or type(asset["size"]) is not int or not 1 <= asset["size"] <= MAX_BYTES:
         raise WithdrawalConflict("No scoped PDF is available")
     if not re.fullmatch(r"[0-9a-f]{64}", asset["key_sha256"]):
@@ -85,7 +90,7 @@ def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, origi
     ):
         raise WithdrawalConflict("The staged PDF storage binding changed")
     size = asset["size"]
-    if media_role == "original":
+    if media_role != "pdf":
         # Attachment responses verify the entire immutable staged source
         # before serving bytes. Originals do not support partial requests.
         response = storage.connection.meta.client.get_object(Bucket=storage.bucket_name, Key=key)
@@ -96,7 +101,29 @@ def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, origi
             ):
                 raise WithdrawalConflict("The staged original metadata changed")
             _verify_bytes(body, asset, output)
-        return size, 0
+        output.seek(0)
+        if media_role == "markdown":
+            if size > 4 * 1024 * 1024:
+                raise WithdrawalConflict("Withdrawal Markdown exceeds its rendering limit")
+            image_digests = {item["key_sha256"] for item in inventory["assets"] if item["role"] == "image"}
+            images = {}
+            for image in file.images.all():
+                digest = sha256(f"files/{image.file.name}".encode()).hexdigest()
+                if digest in image_digests:
+                    images[image.name] = digest if image.name not in images else None
+            sanitized = private_markdown(output.read().decode("utf-8"), images, str(operation.pk)).encode()
+            output.seek(0)
+            output.truncate()
+            output.write(sanitized)
+            return len(sanitized), 0, "text/markdown; charset=utf-8"
+        if media_role == "image":
+            image = Image.open(output, formats=("PNG", "JPEG"))
+            if image.width * image.height > 16_000_000:
+                raise WithdrawalConflict("Withdrawal image exceeds its rendering limit")
+            content_type = {"PNG": "image/png", "JPEG": "image/jpeg"}[image.format]
+            image.verify()
+            return size, 0, content_type
+        return size, 0, "application/octet-stream"
 
     proof = inventory.get("pdf_object")
     if not isinstance(proof, dict) or not valid_etag(proof.get("etag")):
@@ -115,7 +142,7 @@ def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, origi
             or response.get("ETag") != proof["etag"] or response.get("ContentLength") != size
         ):
             raise WithdrawalConflict("The staged PDF metadata changed")
-        return size, 0
+        return size, 0, "application/pdf"
 
     if not range_header:
         response = client.get_object(**params)
@@ -126,7 +153,7 @@ def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, origi
             ):
                 raise WithdrawalConflict("The staged PDF metadata changed")
             _verify_bytes(body, asset, output)
-        return size, 0
+        return size, 0, "application/pdf"
 
     start, end = interval
     first, last = start // PDF_BLOCK_BYTES, end // PDF_BLOCK_BYTES
@@ -148,7 +175,7 @@ def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, origi
             output.write(block)
         if body.read(1):
             raise WithdrawalConflict("The staged PDF range exceeded its verified length")
-    return size, aligned_start
+    return size, aligned_start, "application/pdf"
 
 
 @csrf_exempt
@@ -172,11 +199,14 @@ def internal_withdrawal_pdf(request):
         original_sha256 = payload["original_sha256"]
         head = payload["head"]
         role = payload["role"]
+        asset_id = payload.get("asset_id")
         if (
             identity_id != f'identity--{UUID(identity_id.removeprefix("identity--"))}'
             or not re.fullmatch(r"[0-9a-f]{64}", original_sha256)
-            or role not in ("pdf", "original")
-            or (role == "original" and request.headers.get("Range"))
+            or role not in ("pdf", "original", "markdown", "image")
+            or (role == "image" and not re.fullmatch(r"[0-9a-f]{64}", asset_id))
+            or (role != "image" and asset_id is not None)
+            or (role != "pdf" and request.headers.get("Range"))
             or type(head) is not bool
             or (head and request.headers.get("Range"))
         ):
@@ -187,9 +217,9 @@ def internal_withdrawal_pdf(request):
     output = SpooledTemporaryFile(max_size=1024 * 1024)
     range_header = request.headers.get("Range")
     try:
-        size, storage_offset = _read_private_pdf(
+        size, storage_offset, content_type = _read_private_pdf(
             operation_id, file_id, expected_job_id, identity_id, original_sha256, output,
-            head=head, range_header=range_header, media_role=role,
+            head=head, range_header=range_header, media_role=role, asset_id=asset_id,
         )
     except Exception:
         output.close()
@@ -200,12 +230,14 @@ def internal_withdrawal_pdf(request):
         "X-Withdrawal-Job": str(expected_job_id),
         "X-Withdrawal-Asset": role,
     }
-    content_type = "application/pdf" if role == "pdf" else "application/octet-stream"
+    if asset_id:
+        headers["X-Withdrawal-Asset-Key"] = asset_id
     if role == "pdf":
         headers["Accept-Ranges"] = "bytes"
-    else:
+    elif role == "original":
         headers["Content-Disposition"] = 'attachment; filename="original"'
         headers["X-Content-Type-Options"] = "nosniff"
+    headers["X-Content-Type-Options"] = "nosniff"
     interval = _interval(range_header, size)
     if interval is None:
         output.close()
