@@ -300,11 +300,14 @@ def _process_file(processor, job, file):
 
 
 def process_post_impl(job_id, file_id=None, *args):
-    from stixify.worker.tasks import TERMINAL_STATES, claim_report_import, finish_job
+    from stixify.worker.tasks import TERMINAL_STATES, claim_report_import, claim_withdrawal_rebuild, finish_job
 
     job = Job.objects.get(id=job_id)
     if job.state in TERMINAL_STATES:
         return job_id
+    if (job.extra or {}).get("withdrawal_operation_id"):
+        if not claim_withdrawal_rebuild(job, timezone.now()):
+            return job_id
     if job.type == models.JobType.IMPORT_FILE:
         worker_started = timezone.now()
         if not claim_report_import(job, worker_started):
@@ -337,6 +340,9 @@ def process_post_impl(job_id, file_id=None, *args):
         if job.type != models.JobType.IMPORT_FILE:
             job.state = models.JobState.PROCESSING
             job.save()
+        from stixify.web.withdrawals import require_current_rebuild_job, require_current_report_publication
+
+        require_current_rebuild_job(file, job)
         processing_profile = file.profile
         if job.type == models.JobType.REPROCESS_FILES and (job.extra or {}).get(
             "profile_id"
@@ -407,7 +413,10 @@ def process_post_impl(job_id, file_id=None, *args):
         with transaction.atomic():
             # Serialize publications of the same file without holding the global
             # Arango upload slot during PostgreSQL metadata or artifact writes.
-            previous = File.objects.select_for_update().only("txt2stix_data").get(pk=file.id)
+            previous = File.objects.select_for_update().only(
+                "txt2stix_data", "tlp_level", "identity_id", "original_sha256",
+            ).get(pk=file.id)
+            require_current_report_publication(previous, file, job)
             if job.type == models.JobType.REPROCESS_FILES and (previous.txt2stix_data or {}).get("pending_cve_ids"):
                 from dogesec_commons.stixifier.cve_reconciliation import extracted_cves
 

@@ -25,6 +25,9 @@ TERMINAL_STATES = (
 
 QUEUE_UNAVAILABLE_ERROR = "The job queue was unavailable. You can retry the report."
 QUEUE_TIMEOUT_ERROR = "Report processing did not start before its queue deadline. Submit the report again to retry."
+WITHDRAWAL_QUEUE_TIMEOUT_ERROR = "The RED rebuild did not start before its queue deadline. Retry the withdrawal."
+DEFAULT_WITHDRAWAL_QUEUE_TIMEOUT_SECONDS = 300
+
 
 
 def finish_job(job_id, error=None, *, failure=None, pending_only=False):
@@ -60,6 +63,7 @@ def finish_job(job_id, error=None, *, failure=None, pending_only=False):
         job.save(update_fields=["state", "error", "extra", "completion_time"])
         if (
             job.type in (models.JobType.IMPORT_FILE, models.JobType.REPROCESS_FILES)
+            and not (job.extra or {}).get("withdrawal_operation_id")
             and settings.CORE_REPORT_COMPLETION_BASE_URL
             and settings.CORE_REPORT_COMPLETION_TOKEN
             and settings.CORE_REPORT_COMPLETION_IDENTITIES
@@ -148,9 +152,15 @@ class JobTask(Task):
 
 
 def new_task(job: Job):
-    file_ids = (job.extra or {}).get("file_ids") if job.type == models.JobType.REPROCESS_FILES else None
+    extra = job.extra or {}
+    file_ids = extra.get("file_ids") if job.type == models.JobType.REPROCESS_FILES else None
+    limit = settings.REPORT_IMPORT_TASK_TIMEOUT_SECONDS
+    deadline = {"soft_time_limit": limit, "time_limit": limit + settings.REPORT_TASK_TIMEOUT_GRACE_SECONDS}
     if file_ids:
         steps = [process_post.si(job.id, file_id) for file_id in file_ids]
+        if extra.get("withdrawal_operation_id") and limit:
+            for step in steps:
+                step.set(**deadline)
         if settings.BULK_REPROCESS_QUEUE and len(file_ids) > 1:
             for step in steps:
                 step.set(queue=settings.BULK_REPROCESS_QUEUE)
@@ -169,9 +179,8 @@ def new_task(job: Job):
             if not settings.OBSTRACTS_IMPORT_QUEUE:
                 raise RuntimeError("Obstracts worker queue is disabled")
             task.set(queue=settings.OBSTRACTS_IMPORT_QUEUE)
-        if job.type == models.JobType.IMPORT_FILE and settings.REPORT_IMPORT_TASK_TIMEOUT_SECONDS:
-            limit = settings.REPORT_IMPORT_TASK_TIMEOUT_SECONDS
-            task.set(soft_time_limit=limit, time_limit=limit + settings.REPORT_TASK_TIMEOUT_GRACE_SECONDS)
+        if job.type == models.JobType.IMPORT_FILE and limit:
+            task.set(**deadline)
     try:
         task.apply_async(
             countdown=POLL_INTERVAL, root_id=str(job.id), task_id=str(job.id),
@@ -180,7 +189,7 @@ def new_task(job: Job):
         record_task_failure((job.id,), {}, exc)
         raise
 
-def create_reprocessing_job(file_ids, options: dict = None):
+def create_reprocessing_job(file_ids, options: dict = None, *, dispatch=True):
     file_ids = [str(file_id) for file_id in file_ids]
     options = dict(options or {})
     options.update(
@@ -204,7 +213,8 @@ def create_reprocessing_job(file_ids, options: dict = None):
         state=models.JobState.PENDING,
         extra=options,
     )
-    new_task(job)
+    if dispatch:
+        new_task(job)
     return job
 
 @shared_task(
@@ -283,6 +293,10 @@ def claim_report_import(job, worker_started):
     if cutoff is not None and job.run_datetime <= cutoff:
         _expire_pending_import(job.pk)
         return False
+    return _claim_pending_report_job(job, worker_started)
+
+
+def _claim_pending_report_job(job, worker_started):
     extra = dict(job.extra or {})
     extra.setdefault("worker_started_at", worker_started.isoformat())
     if not Job.objects.filter(pk=job.pk, state=models.JobState.PENDING).update(
@@ -292,6 +306,39 @@ def claim_report_import(job, worker_started):
     job.state = models.JobState.PROCESSING
     job.extra = extra
     return True
+
+
+def _withdrawal_queue_cutoff(now):
+    seconds = settings.REPORT_IMPORT_QUEUE_TIMEOUT_SECONDS or DEFAULT_WITHDRAWAL_QUEUE_TIMEOUT_SECONDS
+    return now - timedelta(seconds=seconds)
+
+
+def _expire_pending_withdrawal(job_id):
+    finish_job(
+        job_id, WITHDRAWAL_QUEUE_TIMEOUT_ERROR,
+        failure={"code": "withdrawal_queue_deadline_exceeded"}, pending_only=True,
+    )
+
+
+def claim_withdrawal_rebuild(job, worker_started):
+    if job.run_datetime <= _withdrawal_queue_cutoff(worker_started):
+        _expire_pending_withdrawal(job.pk)
+        return False
+    return _claim_pending_report_job(job, worker_started)
+
+
+@shared_task
+def expire_pending_withdrawal_rebuilds():
+    expired = models.ReportWithdrawal.objects.filter(
+        phase=models.ReportWithdrawal.Phase.REBUILDING,
+        rebuild_job__state=models.JobState.PENDING,
+        rebuild_job__run_datetime__lte=_withdrawal_queue_cutoff(timezone.now()),
+    ).order_by("rebuild_job__run_datetime").values_list("rebuild_job_id", flat=True)[:100]
+    for job_id in list(expired):
+        try:
+            _expire_pending_withdrawal(job_id)
+        except Job.DoesNotExist:
+            continue
 
 
 @shared_task

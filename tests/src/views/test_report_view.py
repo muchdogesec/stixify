@@ -30,6 +30,9 @@ from tests.src.views import bundles
 from tests.src.views.test_topic_view import VEC1
 from tests.utils import Transport
 
+# Report reads now consult PostgreSQL for the withdrawal visibility fence.
+pytestmark = pytest.mark.django_db
+
 if typing.TYPE_CHECKING:
     from stixify import settings
 

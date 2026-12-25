@@ -136,7 +136,7 @@ djangorestframework==3.18.2
     #   drf-spectacular
 docstring-parser==0.17.0
     # via anthropic
-dogesec-commons[stixifier]==1.5.14
+dogesec-commons[stixifier]==1.5.15
     # via -r requirements.in
 drf-spectacular==0.29.0
     # via
