@@ -15,6 +15,7 @@ from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
+from stixify.web.models import ReportWithdrawal
 from stixify.web.withdrawal_inventory import MAX_BYTES
 from stixify.web.withdrawal_markdown import private_markdown
 from stixify.web.withdrawal_replacement import (
@@ -58,12 +59,22 @@ def _interval(range_header, size):
     return (offset, end) if offset <= end else None
 
 
+def _verified_reopened_media_receipt(operation, file):
+    """No authenticated retirement producer or durable receipt exists yet."""
+    return False
+
+
 @transaction.atomic
 def _read_private_pdf(operation_id, file_id, expected_job_id, identity_id, original_sha256, output, *, head, range_header, media_role, asset_id):
     kwargs = {"identity_id": identity_id, "original_sha256": original_sha256}
     operation, file = lock_withdrawal_scope(operation_id, file_id, **kwargs)
     if operation.rebuild_job_id != expected_job_id or not _verified_red_graph(operation, file):
         raise WithdrawalConflict("The exact RED rebuild is unavailable")
+
+    if operation.phase == ReportWithdrawal.Phase.COMPLETED and (
+        operation.completed_at is None or not _verified_reopened_media_receipt(operation, file)
+    ):
+        raise WithdrawalConflict("The reopened private media receipt is unavailable")
 
     inventory = operation.replacement_manifest
     expected = {

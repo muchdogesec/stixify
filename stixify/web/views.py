@@ -442,6 +442,8 @@ class FileView(
     @decorators.action(detail=True, methods=["GET"])
     def markdown(self, request, *args, file_id=None, **kwargs):
         obj: File = self.get_object()
+        if hasattr(obj, "reportwithdrawal"):
+            raise exceptions.NotFound()
         if not obj.markdown_file:
             raise exceptions.NotFound({"error": "No markdown for this file"})
 
@@ -477,6 +479,8 @@ class FileView(
     @decorators.action(detail=True, methods=["GET"], renderer_classes=[PDFRenderer])
     def pdf(self, request, *args, file_id=None, **kwargs):
         obj: File = self.get_object()
+        if hasattr(obj, "reportwithdrawal"):
+            raise exceptions.NotFound()
         if not obj.archived_pdf:
             raise exceptions.NotFound({"error": "No archived PDF for this file"})
         _, _, name = obj.archived_pdf.name.rpartition("/")
@@ -500,7 +504,10 @@ class FileView(
     )
     @decorators.action(detail=True, pagination_class=Pagination("images"))
     def images(self, request, file_id=None, image=None):
-        queryset = self.get_object().images.order_by("name")
+        file = self.get_object()
+        if hasattr(file, "reportwithdrawal"):
+            raise exceptions.NotFound()
+        queryset = file.images.order_by("name")
         paginator = Pagination("images")
 
         page = paginator.paginate_queryset(queryset, request, self)

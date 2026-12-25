@@ -308,3 +308,18 @@ def test_stage_exact_replacements_across_local_s3_transport(
     assert operation.phase == models.ReportWithdrawal.Phase.REBUILDING
     assert operation.completed_at is None
     assert references == (file.file.name, file.markdown_file.name, file.pdf_file.name)
+
+    from django.utils import timezone
+    from stixify.web.serializers import FileSerializer
+
+    operation.phase = models.ReportWithdrawal.Phase.COMPLETED
+    operation.completed_at = timezone.now()
+    operation.save(update_fields=["phase", "completed_at"])
+    assert read(role="original").status_code == 404
+    snapshot = FileSerializer(models.File.objects.get(pk=file.pk)).data
+    assert snapshot["download_url"] is None and snapshot["archived_pdf"] is None
+    monkeypatch.setattr("stixify.web.withdrawal_private_pdf._verified_reopened_media_receipt",
+                        lambda candidate, source: candidate.pk == operation.pk and source.pk == file.pk)
+    response = read(role="original")
+    assert response.status_code == 200
+    assert b"".join(response.streaming_content) == b"exact original bytes"
