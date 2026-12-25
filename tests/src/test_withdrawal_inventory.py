@@ -428,8 +428,15 @@ def test_stage_exact_replacements_across_local_s3_transport(
     assert read(role="original").status_code == 404
     snapshot = FileSerializer(models.File.objects.get(pk=file.pk)).data
     assert snapshot["download_url"] is None and snapshot["archived_pdf"] is None
-    monkeypatch.setattr("stixify.web.withdrawal_private_pdf._verified_reopened_media_receipt",
-                        lambda candidate, source: candidate.pk == operation.pk and source.pk == file.pk)
+    monkeypatch.setattr(
+        "stixify.web.withdrawal_retirement._provider_observation_is_authoritative",
+        lambda candidate, stored: candidate.pk == operation.pk and stored == receipt,
+    )
+    operation.retirement_receipt = {**receipt, "hosted_inventory_sha256": "f" * 64}
+    operation.save(update_fields=["retirement_receipt"])
+    assert read(role="original").status_code == 404
+    operation.retirement_receipt = receipt
+    operation.save(update_fields=["retirement_receipt"])
     response = read(role="original")
     assert response.status_code == 200
     assert b"".join(response.streaming_content) == b"exact original bytes"

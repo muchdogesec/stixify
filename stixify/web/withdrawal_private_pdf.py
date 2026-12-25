@@ -22,6 +22,7 @@ from stixify.web.withdrawal_replacement import (
     PDF_BLOCK_BYTES, _verify_bytes, private_withdrawal_storage, read_exact_block, valid_etag,
     withdrawal_replacement_key, withdrawal_storage_digest,
 )
+from stixify.web.withdrawal_retirement import _bound_authoritative_receipt
 from stixify.web.withdrawals import WithdrawalConflict, _verified_red_graph, lock_withdrawal_scope
 
 
@@ -60,8 +61,14 @@ def _interval(range_header, size):
 
 
 def _verified_reopened_media_receipt(operation, file):
-    """No authenticated retirement producer or durable receipt exists yet."""
-    return False
+    """Bind this read to the same authoritative receipt as terminal status."""
+    candidate = operation.retirement_receipt
+    return (
+        isinstance(candidate, dict)
+        and _bound_authoritative_receipt(
+            operation, file, operation.rebuild_job_id, candidate.get("sha256"),
+        ) is not None
+    )
 
 
 @transaction.atomic
