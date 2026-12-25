@@ -13,6 +13,7 @@ from uuid import UUID
 
 from django.db import transaction
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from stixify.web.models import ReportWithdrawal
 from stixify.web.withdrawals import WithdrawalConflict, _verified_red_graph, lock_withdrawal_scope
@@ -157,18 +158,7 @@ def _check_replacement_storage(operation, file, manifest):
         raise WithdrawalConflict("Could not verify the staged retirement assets") from None
 
 
-@transaction.atomic
-def _finalize_retirement(
-    operation_id, file_id, *, identity_id, original_sha256, rebuild_job_id, receipt_sha256,
-):
-    """Prepare the terminal transition without exposing a production entrypoint."""
-    from django.utils.dateparse import parse_datetime
-    from stixify.web.models import Job
-
-    operation, file = lock_withdrawal_scope(
-        operation_id, file_id, identity_id=identity_id, original_sha256=original_sha256,
-    )
-    operation = ReportWithdrawal.objects.select_for_update().get(pk=operation.pk)
+def _bound_authoritative_receipt(operation, file, rebuild_job_id, receipt_sha256):
     receipt = operation.retirement_receipt
     manifest = operation.replacement_manifest
     scope = {
@@ -197,16 +187,37 @@ def _finalize_retirement(
         ))
         or not _provider_observation_is_authoritative(operation, receipt)
     ):
+        return None
+
+    try:
+        verified_at = parse_datetime(receipt["verified_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not verified_at or not timezone.is_aware(verified_at) or not operation.created_at <= verified_at <= timezone.now():
+        return None
+    return receipt
+
+
+@transaction.atomic
+def _finalize_retirement(
+    operation_id, file_id, *, identity_id, original_sha256, rebuild_job_id, receipt_sha256,
+):
+    """Prepare the terminal transition without exposing a production entrypoint."""
+    from stixify.web.models import Job
+
+    operation, file = lock_withdrawal_scope(
+        operation_id, file_id, identity_id=identity_id, original_sha256=original_sha256,
+    )
+    operation = ReportWithdrawal.objects.select_for_update().get(pk=operation.pk)
+    if _bound_authoritative_receipt(operation, file, rebuild_job_id, receipt_sha256) is None:
         raise WithdrawalConflict("No authoritative retirement receipt matched the scope")
+    manifest = operation.replacement_manifest
 
     completed = operation.phase == ReportWithdrawal.Phase.COMPLETED
     if not completed and operation.phase != ReportWithdrawal.Phase.REBUILDING:
         raise WithdrawalConflict("The withdrawal is not ready for completion")
     if completed != (operation.completed_at is not None):
         raise WithdrawalConflict("The withdrawal completion state is inconsistent")
-    verified_at = parse_datetime(receipt["verified_at"])
-    if not verified_at or not timezone.is_aware(verified_at) or not operation.created_at <= verified_at <= timezone.now():
-        raise WithdrawalConflict("The retirement observation time cannot authorize completion")
     operation.rebuild_job = Job.objects.select_for_update().filter(pk=rebuild_job_id).first()
     if not _verified_red_graph(operation, file):
         raise WithdrawalConflict("A verified RED rebuild is required before completion")
@@ -216,3 +227,32 @@ def _finalize_retirement(
         operation.completed_at = timezone.now()
         operation.save(update_fields=["phase", "completed_at"])
     return receipt_sha256
+
+
+def _terminal_status_evidence(operation, file, expected_job_id):
+    """Called under the File lock by the authenticated status reader."""
+    from stixify.web.models import Job
+
+    if expected_job_id is None or operation.phase != ReportWithdrawal.Phase.COMPLETED:
+        return {}
+    operation = ReportWithdrawal.objects.select_for_update().get(pk=operation.pk)
+    if operation.completed_at is None or operation.phase != ReportWithdrawal.Phase.COMPLETED:
+        return {}
+    candidate = operation.retirement_receipt
+    if not isinstance(candidate, dict):
+        return {}
+    digest = candidate.get("sha256")
+    receipt = _bound_authoritative_receipt(operation, file, expected_job_id, digest)
+    if receipt is None:
+        return {}
+    operation.rebuild_job = Job.objects.select_for_update().filter(pk=expected_job_id).first()
+    snapshot = _verified_red_graph(operation, file, snapshot=True)
+    if snapshot is None:
+        return {}
+    return {
+        "retirement_receipt_sha256": digest,
+        "replacement_manifest_sha256": receipt["manifest_sha256"],
+        "hosted_inventory_sha256": receipt["hosted_inventory_sha256"],
+        "hosted_alias_coverage_sha256": receipt["hosted_alias_coverage_sha256"],
+        "report_snapshot": snapshot,
+    }

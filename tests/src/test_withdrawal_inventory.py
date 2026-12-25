@@ -333,6 +333,28 @@ def test_stage_exact_replacements_across_local_s3_transport(
     assert receipt["sha256"] == receipt_digest
     assert operation.phase == models.ReportWithdrawal.Phase.REBUILDING
 
+    settings.REPORT_WITHDRAWAL_STATUS_SECRET = "fixture-status"
+    terminal_fields = {
+        "retirement_receipt_sha256": receipt_digest,
+        "replacement_manifest_sha256": observation.manifest_sha256,
+        "hosted_inventory_sha256": observation.hosted_inventory_sha256,
+        "hosted_alias_coverage_sha256": observation.hosted_alias_coverage_sha256,
+    }
+
+    def authenticated_status(**changes):
+        return client.post(
+            "/internal/report-withdrawal/status/",
+            {
+                **scope, "operation_id": str(operation.pk), "file_id": str(file.pk),
+                "expected_job_id": str(job.pk), **changes,
+            },
+            content_type="application/json", HTTP_AUTHORIZATION="Bearer fixture-status",
+        )
+
+    graph_only = authenticated_status().json()
+    assert graph_only["graph_verified"]
+    assert not terminal_fields.keys() & graph_only.keys()
+
     finalize_args = {**scope, "rebuild_job_id": job.pk, "receipt_sha256": receipt_digest}
     with pytest.raises(WithdrawalConflict, match="No authoritative"):
         _finalize_retirement(operation.pk, file.pk, **finalize_args)
@@ -358,6 +380,29 @@ def test_stage_exact_replacements_across_local_s3_transport(
             assert _finalize_retirement(operation.pk, file.pk, **finalize_args) == receipt_digest
             operation.refresh_from_db()
             assert operation.completed_at == completed_at
+            response = authenticated_status()
+            assert response.status_code == 200
+            report = response.json()
+            assert report["graph_verified"] is True
+            assert {key: report[key] for key in terminal_fields} == terminal_fields
+            snapshot = report["report_snapshot"]
+            assert snapshot["id"] == file.report_id
+            assert snapshot["type"] == "report"
+            assert snapshot["created_by_ref"] == file.identity_id
+            assert snapshot["object_marking_refs"] == [models.TLP_LEVEL_STIX_ID_MAPPING[models.TLP_Levels.RED]]
+            assert "_stixify_report_id" not in snapshot
+            assert not terminal_fields.keys() & authenticated_status(expected_job_id=None).json().keys()
+            assert authenticated_status(expected_job_id=str(uuid4())).status_code == 404
+            operation.retirement_receipt = {**receipt, "hosted_inventory_sha256": "f" * 64}
+            operation.save(update_fields=["retirement_receipt"])
+            assert not terminal_fields.keys() & authenticated_status().json().keys()
+            operation.retirement_receipt = receipt
+            operation.save(update_fields=["retirement_receipt"])
+            fixture_verifier.setattr(
+                "stixify.web.withdrawal_retirement._provider_observation_is_authoritative",
+                lambda *_: False,
+            )
+            assert not terminal_fields.keys() & authenticated_status().json().keys()
             transaction.set_rollback(True)
 
     pdf_asset = next(asset for asset in manifest["assets"] if asset["role"] == "pdf")

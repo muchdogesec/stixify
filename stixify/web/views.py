@@ -1062,6 +1062,14 @@ class ReportView(viewsets.ViewSet):
 
     @classmethod
     def withdrawal_graph_is_red(cls, report_id, identity_id):
+        return cls._read_withdrawal_red_graph(report_id, identity_id, snapshot=False) is not None
+
+    @classmethod
+    def withdrawal_red_report_snapshot(cls, report_id, identity_id):
+        return cls._read_withdrawal_red_graph(report_id, identity_id, snapshot=True)
+
+    @classmethod
+    def _read_withdrawal_red_graph(cls, report_id, identity_id, *, snapshot):
         helper = ArangoDBHelper(settings.VIEW_NAME, request.Request(HttpRequest()))
         marks = TLP_LEVEL_STIX_ID_MAPPING
         rows = list(helper.db.aql.execute(
@@ -1071,19 +1079,30 @@ class ReportView(viewsets.ViewSet):
             OPTIONS {waitForSync: true}
             FILTER (doc.id == @report_id AND doc.type == "report")
                 OR @public_markings ANY IN (doc.object_marking_refs || [])
-            RETURN {id: doc.id, created_by_ref: doc.created_by_ref, marks: doc.object_marking_refs}
+            RETURN @snapshot ? KEEP(doc, KEYS(doc, true))
+                : {id: doc.id, type: doc.type, created_by_ref: doc.created_by_ref,
+                   object_marking_refs: doc.object_marking_refs}
             """,
             bind_vars={
                 "@view": settings.VIEW_NAME, "report_id": cls.fix_report_id(report_id),
-                "public_markings": [marks[TLP_Levels.CLEAR], marks[TLP_Levels.GREEN]],
+                "snapshot": snapshot, "public_markings": [marks[TLP_Levels.CLEAR], marks[TLP_Levels.GREEN]],
             },
         ))
-        return (
-            len(rows) == 1 and rows[0]["id"] == cls.fix_report_id(report_id)
-            and rows[0]["created_by_ref"] == identity_id
-            and marks[TLP_Levels.RED] in (rows[0]["marks"] or [])
-            and not set(rows[0]["marks"]) & {marks[TLP_Levels.CLEAR], marks[TLP_Levels.GREEN]}
-        )
+        if len(rows) != 1:
+            return None
+        report = rows[0]
+        markings = report.get("object_marking_refs")
+        if (
+            report.get("id") != cls.fix_report_id(report_id)
+            or report.get("type") != "report"
+            or report.get("created_by_ref") != identity_id
+            or not isinstance(markings, list)
+            or not all(isinstance(mark, str) for mark in markings)
+            or marks[TLP_Levels.RED] not in markings
+            or {marks[TLP_Levels.CLEAR], marks[TLP_Levels.GREEN]}.intersection(markings)
+        ):
+            return None
+        return report
 
     @classmethod
     def remove_report(cls, report_id, *, imported=False):

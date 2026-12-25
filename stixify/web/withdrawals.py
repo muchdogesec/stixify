@@ -188,11 +188,11 @@ def start_report_withdrawal_rebuild(operation_id):
     return job
 
 
-def _verified_red_graph(operation, file):
+def _verified_red_graph(operation, file, *, snapshot=False):
     from stixify.web.views import ReportView
 
     job = operation.rebuild_job
-    return (
+    valid_scope = (
         operation.phase in (ReportWithdrawal.Phase.REBUILDING, ReportWithdrawal.Phase.COMPLETED)
         and job is not None
         and job.type == JobType.REPROCESS_FILES
@@ -202,8 +202,10 @@ def _verified_red_graph(operation, file):
         and file.tlp_level == TLP_Levels.RED
         and file.identity_id == operation.identity_id
         and file.original_sha256 == operation.original_sha256
-        and ReportView.withdrawal_graph_is_red(file.report_id, file.identity_id)
     )
+    if snapshot:
+        return ReportView.withdrawal_red_report_snapshot(file.report_id, file.identity_id) if valid_scope else None
+    return valid_scope and ReportView.withdrawal_graph_is_red(file.report_id, file.identity_id)
 
 
 def lock_withdrawal_scope(operation_id, file_id, *, identity_id, original_sha256):
@@ -227,13 +229,17 @@ def read_report_withdrawal(operation_id, file_id, *, identity_id, original_sha25
     )
     if expected_job_id is not None and operation.rebuild_job_id != expected_job_id:
         raise WithdrawalConflict("No withdrawal matched the approved scope")
+    from stixify.web.withdrawal_retirement import _terminal_status_evidence
+
     job = operation.rebuild_job
+    evidence = _terminal_status_evidence(operation, file, expected_job_id)
     return {
         "operation_id": str(operation.pk), "file_id": str(file.pk), "report_id": file.report_id,
         "identity_id": file.identity_id, "original_sha256": file.original_sha256,
         "rebuild_job_id": str(job.pk) if job else None, "rebuild_job_state": job.state if job else None,
         "phase": operation.phase, "tlp_level": file.tlp_level,
-        "graph_verified": _verified_red_graph(operation, file),
+        "graph_verified": bool(evidence) or _verified_red_graph(operation, file),
+        **evidence,
     }
 
 
