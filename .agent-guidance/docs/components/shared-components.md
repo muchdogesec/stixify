@@ -15,6 +15,11 @@ Change it when behavior is genuinely common to core products. Do not patch an
 installed copy in a consumer or duplicate it into one core. A release requires
 consumer version updates and compatibility tests.
 
+## Frontend design
+
+Follow the [web app design guide](../brand/web-app-design.md) when proposing or
+changing a shared UI pattern. It defines how app PRs feed the brand kit.
+
 ## `web_commons`
 
 Shared code used inside hosted web backends. It owns reusable users,
