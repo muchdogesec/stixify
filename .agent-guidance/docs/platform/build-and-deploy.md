@@ -170,3 +170,7 @@ produces a reproducible graph.
    release complete.
 9. Preserve the previous healthy release and recovery points until the new
    release satisfies the rollback window and all post-deploy checks.
+
+## Product billing notifications
+
+See [Stripe billing alerts in Slack](billing-slack-alerts.md) for the shared alert contract, channel verification, and legacy cutover.
