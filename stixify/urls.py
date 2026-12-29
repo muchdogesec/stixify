@@ -18,10 +18,12 @@ from django.conf import settings
 from django.contrib import admin
 from django.urls import path, include
 from rest_framework import routers
-from dogesec_commons.objects import views as arango_views
 from dogesec_commons.stixifier.views import ProfileView, ExtractorsView
 from stixify.web.topics import TopicView, internal_topic_evidence
 from stixify.web.obstracts import ingest
+from stixify.web import graph_reads
+from stixify.web.withdrawal_status import internal_withdrawal_status
+from stixify.web.withdrawal_private_pdf import internal_withdrawal_pdf
 from .web.views import FileView, JobView, ReportView, SchemaViewCached, HealthCheckView, TasksView
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from django.conf.urls.static import static
@@ -49,11 +51,11 @@ router.register('jobs', JobView, 'job-view')
 router.register('reports', ReportView, 'report-view')
 router.register('identities', IdentityView, "identity-view")
 # objects
-router.register("objects", arango_views.ObjectsWithReportsView, "object-view-orig")
-router.register('objects/smos', arango_views.SMOView, "object-view-smo")
-router.register('objects/scos', arango_views.SCOView, "object-view-sco")
-router.register('objects/sros', arango_views.SROView, "object-view-sro")
-router.register('objects/sdos', arango_views.SDOView, "object-view-sdo")
+router.register("objects", graph_reads.StixifyObjectsView, "object-view-orig")
+router.register('objects/smos', graph_reads.StixifySMOView, "object-view-smo")
+router.register('objects/scos', graph_reads.StixifySCOView, "object-view-sco")
+router.register('objects/sros', graph_reads.StixifySROView, "object-view-sro")
+router.register('objects/sdos', graph_reads.StixifySDOView, "object-view-sdo")
 # values
 router.register('values/scos', SCOValueView, "values-view-sco")
 router.register('values/sdos', SDOValueView, "values-view-sdo")
@@ -68,6 +70,8 @@ healthcheck.register('', HealthCheckView, "service-status-view")
 urlpatterns = [
     path("internal/obstracts/import/", ingest),
     path("internal/topics/evidence/", internal_topic_evidence),
+    path("internal/report-withdrawal/status/", internal_withdrawal_status),
+    path("internal/report-withdrawal/media/", internal_withdrawal_pdf),
     path(f'api/healthcheck/', include(healthcheck.urls)),
     path(f'api/{API_VERSION}/', include(router.urls)),
     path('admin/', admin.site.urls),

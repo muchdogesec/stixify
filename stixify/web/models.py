@@ -441,3 +441,22 @@ class ObstractsUpload(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     created = models.DateTimeField(auto_now_add=True, db_index=True)
     keys = models.JSONField()
+
+
+class ReportWithdrawal(models.Model):
+    class Phase(models.TextChoices):
+        QUARANTINED = "quarantined"
+        GRAPH_REMOVED = "graph_removed"
+        REBUILDING = "rebuilding"
+        COMPLETED = "completed"
+
+    id = models.UUIDField(primary_key=True)
+    file = models.OneToOneField(File, on_delete=models.CASCADE)
+    identity_id = models.CharField(max_length=64)
+    original_sha256 = models.CharField(max_length=64)
+    phase = models.CharField(max_length=20, choices=Phase, default=Phase.QUARANTINED)
+    rebuild_job = models.OneToOneField(Job, on_delete=models.SET_NULL, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    completed_at = models.DateTimeField(null=True, editable=False)
+    replacement_manifest = models.JSONField(null=True, editable=False)
+    retirement_receipt = models.JSONField(null=True, editable=False)

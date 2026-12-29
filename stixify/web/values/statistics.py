@@ -4,13 +4,13 @@ from datetime import UTC, datetime, timedelta
 
 from django.core.cache import cache
 from django.utils import timezone
-from django.db.models import Count
+from django.db.models import Count, Max
 
 from rest_framework import exceptions, serializers, viewsets
 from rest_framework.response import Response
 
 from drf_spectacular.utils import extend_schema, extend_schema_serializer
-from stixify.web.models import ObjectValue
+from stixify.web.models import ObjectValue, ReportWithdrawal
 from stixify.web.autoschema import DEFAULT_400_ERROR, DEFAULT_404_ERROR
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter
@@ -35,6 +35,13 @@ EXPIRE_MINUTES = 60
 MAX_TIME_BEFORE_REFRESH = 45
 
 
+def _statistics_cache_key():
+    withdrawal = ReportWithdrawal.objects.aggregate(count=Count("pk"), last=Max("created_at"))
+    if withdrawal["last"] is None:
+        return CACHE_KEY
+    return f'{CACHE_KEY}:withdrawals:{withdrawal["count"]}:{withdrawal["last"].isoformat()}'
+
+
 def _top10(knowledgebase: str, since: datetime, until: datetime):
     """Return top 10 stix_ids for a given knowledgebase and time window, ranked by occurrence count."""
     return (
@@ -43,6 +50,7 @@ def _top10(knowledgebase: str, since: datetime, until: datetime):
             file__modified__gte=since,
             file__modified__lt=until,
         )
+        .exclude(file_id__in=ReportWithdrawal.objects.values("file_id"))
         .values("stix_id", "values")
         .annotate(count=Count("file_id", distinct=True))
         .order_by("-count")[:10]
@@ -61,18 +69,20 @@ def _build_category(category_label: str, knowledgebase: str, now: datetime, days
     }
 
 def _build_categories(now: datetime, days: int, category_labels=STATISTICS_KNOWLEDGEBASES):
-    data = cache.get(CACHE_KEY)
+    key = _statistics_cache_key()
+    data = cache.get(key)
     if not data:
-        data = build_data_and_add_to_cache(now)
+        data = build_data_and_add_to_cache(now, key=key)
     return data["time"], [data[days][knowledgebase] for knowledgebase in category_labels]
 
 def ensure_statistics_data(now: datetime):
     now_ts = now.timestamp()
-    data = cache.get(CACHE_KEY)
+    key = _statistics_cache_key()
+    data = cache.get(key)
     if not data:
-        return build_data_and_add_to_cache(now)
+        return build_data_and_add_to_cache(now, key=key)
     if now_ts - data["time"] > (60 * MAX_TIME_BEFORE_REFRESH):
-        return build_data_and_add_to_cache(now)
+        return build_data_and_add_to_cache(now, key=key)
     return data
 
 
@@ -83,12 +93,13 @@ def _build_data_for_categories(now, days, category_labels):
     }
 
 
-def build_data_and_add_to_cache(now: datetime):
+def build_data_and_add_to_cache(now: datetime, *, key=None):
+    key = key or _statistics_cache_key()
     logging.info("re-Building statistics cache")
     data_7_days = _build_data_for_categories(now, 7, STATISTICS_KNOWLEDGEBASES)
     data_30_days = _build_data_for_categories(now, 30, STATISTICS_KNOWLEDGEBASES)
     data = {7: data_7_days, 30: data_30_days, "time": now.timestamp()}
-    cache.set(CACHE_KEY, data, timeout=60 * EXPIRE_MINUTES)
+    cache.set(key, data, timeout=60 * EXPIRE_MINUTES)
     return data
 
 class TrendingEntrySerializer(serializers.Serializer):

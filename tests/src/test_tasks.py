@@ -315,3 +315,20 @@ def test_unavailable_broker_finishes_job_without_worker_start(stixify_job, monke
         assert stixify_job.file_id is not None
     else:
         assert stixify_job.file_id is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("withdrawal", [False, True])
+def test_rebuild_dispatch_uses_report_runtime_budget(stixify_file, settings, withdrawal):
+    settings.REPORT_IMPORT_TASK_TIMEOUT_SECONDS = 180
+    settings.REPORT_TASK_TIMEOUT_GRACE_SECONDS = 20
+    options = {"withdrawal_operation_id": "fixture"} if withdrawal else {}
+    job = tasks.create_reprocessing_job([stixify_file.pk], options, dispatch=False)
+
+    with patch.object(tasks, "chain") as chain:
+        tasks.new_task(job)
+
+    (step,) = chain.call_args.args
+    chain.return_value.apply_async.assert_called_once()
+    assert step.options.get("soft_time_limit") == (180 if withdrawal else None)
+    assert step.options.get("time_limit") == (200 if withdrawal else None)

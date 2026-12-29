@@ -31,6 +31,7 @@ from django.contrib.postgres.aggregates import ArrayAgg
 
 
 from stixify.web.models import ObjectValue, TLP_Levels
+from stixify.web.withdrawals import quarantined_file_ids
 from .values import sco_value_map, sdo_value_map, KB_TYPES
 from .serializers import ObjectValueSerializer
 from dogesec_commons.utils import Ordering, Pagination
@@ -166,7 +167,7 @@ class BaseObjectValueView(mixins.ListModelMixin, viewsets.GenericViewSet):
         if self.allowed_types:
             queryset = queryset.filter(type__in=self.allowed_types)
 
-        queryset = queryset.filter(is_dupe=False)
+        queryset = queryset.filter(is_dupe=False).exclude(file_id__in=quarantined_file_ids())
 
         return queryset
 
