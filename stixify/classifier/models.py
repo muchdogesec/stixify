@@ -41,6 +41,20 @@ class TopicContinuation(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
 
+class ReviewedTopicMemberChange(models.Model):
+    """Keep the exact applied approval and its guarded inverse auditable."""
+
+    checkpoint = models.CharField(primary_key=True, max_length=64, editable=False)
+    topic_id = models.UUIDField(editable=False)
+    report_id = models.UUIDField(editable=False)
+    embedding_id = models.UUIDField(editable=False)
+    before_digest = models.CharField(max_length=64, editable=False)
+    after_digest = models.CharField(max_length=64, editable=False)
+    retained_evidence_digest = models.CharField(max_length=64, editable=False)
+    applied_at = models.DateTimeField(auto_now_add=True)
+    reverted_at = models.DateTimeField(null=True, editable=False)
+
+
 def published_topics():
     from stixify.web.models import TLP_Levels
 
