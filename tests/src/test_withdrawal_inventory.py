@@ -440,3 +440,112 @@ def test_stage_exact_replacements_across_local_s3_transport(
     response = read(role="original")
     assert response.status_code == 200
     assert b"".join(response.streaming_content) == b"exact original bytes"
+
+
+@pytest.fixture
+def producer_fixture(archive, monkeypatch):
+    from stixify.web.views import ReportView
+    from stixify.web.withdrawal_retirement import ApprovedRetirementFixture, canonical_digest
+
+    file, operation, scope = archive
+    job = models.Job.objects.create(
+        type=models.JobType.REPROCESS_FILES, state=models.JobState.COMPLETED,
+        extra={"withdrawal_operation_id": str(operation.pk), "file_ids": [str(file.pk)]},
+    )
+    operation.phase = models.ReportWithdrawal.Phase.REBUILDING
+    operation.rebuild_job = job
+    operation.replacement_manifest = {
+        "scope": "staged_core_replacements_only",
+        "operation_id": str(operation.pk), "file_id": str(file.pk), "report_id": file.report_id,
+        "rebuild_job_id": str(job.pk), **scope,
+        "assets": [{"role": "original", "sha256": file.original_sha256}],
+    }
+    operation.save(update_fields=["phase", "rebuild_job", "replacement_manifest"])
+    graph_checks = []
+
+    def graph_is_red(report_id, identity_id):
+        graph_checks.append((report_id, identity_id))
+        return True
+
+    monkeypatch.setattr(ReportView, "withdrawal_graph_is_red", graph_is_red)
+    pin = ApprovedRetirementFixture(
+        operation_id=operation.pk, file_id=UUID(str(file.pk)), rebuild_job_id=job.pk,
+        manifest_sha256=canonical_digest(operation.replacement_manifest), **scope,
+    )
+    return file, operation, job, pin, graph_checks
+
+
+@pytest.mark.django_db
+def test_retirement_producer_reads_exact_pinned_scope_without_recording(producer_fixture, monkeypatch):
+    from stixify.web.withdrawal_retirement import _resolve_retirement_producer_scope
+
+    file, operation, job, pin, graph_checks = producer_fixture
+
+    def no_storage_read(*args, **kwargs):
+        pytest.fail("Producer scope read contacted archive storage")
+
+    monkeypatch.setattr(file.file.storage, "open", no_storage_read)
+    monkeypatch.setattr(file.file.storage, "listdir", no_storage_read)
+    scope = _resolve_retirement_producer_scope(pin)
+    assert scope == {
+        "operation_id": str(operation.pk), "publication_generation": str(operation.pk),
+        "file_id": str(file.pk), "report_id": file.report_id, "identity_id": file.identity_id,
+        "team_id": file.identity_id.removeprefix("identity--"),
+        "original_sha256": file.original_sha256, "rebuild_job_id": str(job.pk),
+        "core_manifest_sha256": pin.manifest_sha256,
+    }
+    assert graph_checks == [(file.report_id, file.identity_id)]
+    assert _resolve_retirement_producer_scope(pin) == scope
+    operation.refresh_from_db()
+    assert operation.retirement_receipt is None and operation.completed_at is None
+    assert operation.phase == models.ReportWithdrawal.Phase.REBUILDING
+
+
+@pytest.mark.django_db
+def test_retirement_producer_refuses_untrusted_inputs_and_changed_pins_before_graph(producer_fixture):
+    from dataclasses import replace
+
+    from stixify.web.withdrawal_retirement import _resolve_retirement_producer_scope
+
+    _, _, _, pin, graph_checks = producer_fixture
+    for candidate in (
+        {}, pin.operation_id,
+        replace(pin, operation_id=uuid4()), replace(pin, file_id=uuid4()),
+        replace(pin, identity_id=f"identity--{uuid4()}"),
+        replace(pin, rebuild_job_id=uuid4()), replace(pin, original_sha256="0" * 64),
+        replace(pin, manifest_sha256="0" * 64),
+    ):
+        with pytest.raises(WithdrawalConflict):
+            _resolve_retirement_producer_scope(candidate)
+    assert graph_checks == []
+
+
+@pytest.mark.django_db
+def test_retirement_producer_detects_manifest_drift_and_invalid_red_rebuild(producer_fixture, monkeypatch):
+    from stixify.web.views import ReportView
+    from stixify.web.withdrawal_retirement import _resolve_retirement_producer_scope
+
+    _, operation, job, pin, graph_checks = producer_fixture
+    assert _resolve_retirement_producer_scope(pin)["core_manifest_sha256"] == pin.manifest_sha256
+    manifest = operation.replacement_manifest
+    models.ReportWithdrawal.objects.filter(pk=operation.pk).update(
+        replacement_manifest={**manifest, "assets": [{"role": "original", "changed": True}]},
+    )
+    with pytest.raises(WithdrawalConflict, match="quarantined generation"):
+        _resolve_retirement_producer_scope(pin)
+    assert len(graph_checks) == 1
+
+    models.ReportWithdrawal.objects.filter(pk=operation.pk).update(replacement_manifest=manifest)
+    models.Job.objects.filter(pk=job.pk).update(state=models.JobState.PROCESSING)
+    with pytest.raises(WithdrawalConflict, match="verified RED rebuild"):
+        _resolve_retirement_producer_scope(pin)
+    assert len(graph_checks) == 1
+
+    models.Job.objects.filter(pk=job.pk).update(state=models.JobState.COMPLETED)
+    monkeypatch.setattr(ReportView, "withdrawal_graph_is_red", lambda *_: False)
+    with pytest.raises(WithdrawalConflict, match="verified RED rebuild"):
+        _resolve_retirement_producer_scope(pin)
+
+    models.ReportWithdrawal.objects.filter(pk=operation.pk).update(phase=models.ReportWithdrawal.Phase.COMPLETED)
+    with pytest.raises(WithdrawalConflict, match="quarantined generation"):
+        _resolve_retirement_producer_scope(pin)

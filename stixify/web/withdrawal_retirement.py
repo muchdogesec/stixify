@@ -20,6 +20,18 @@ from stixify.web.withdrawals import WithdrawalConflict, _verified_red_graph, loc
 
 
 @dataclass(frozen=True)
+class ApprovedRetirementFixture:
+    """Exact pin loaded by a protected producer from its own fixture registry."""
+
+    operation_id: UUID
+    file_id: UUID
+    identity_id: str
+    original_sha256: str
+    rebuild_job_id: UUID
+    manifest_sha256: str
+
+
+@dataclass(frozen=True)
 class RetirementObservation:
     operation_id: UUID
     file_id: UUID
@@ -41,6 +53,75 @@ class RetirementObservation:
 
 def canonical_digest(value):
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _staged_manifest_matches(manifest, scope, manifest_sha256):
+    return (
+        isinstance(manifest, dict)
+        and bool(manifest.get("assets"))
+        and all(manifest.get(key) == value for key, value in scope.items())
+        and canonical_digest(manifest) == manifest_sha256
+    )
+
+
+@transaction.atomic
+def _resolve_retirement_producer_scope(fixture):
+    """Read a trusted fixture pin under the Core locks before any provider observation.
+
+    This is an in-process check only. The producer owns approval and obtains
+    the fixture from its protected registry. The read confers no receipt authority.
+    """
+    from stixify.web.models import Job
+
+    if type(fixture) is not ApprovedRetirementFixture:
+        raise WithdrawalConflict("An approved internal retirement fixture is required")
+    try:
+        team_id = UUID(fixture.identity_id.removeprefix("identity--"))
+    except (AttributeError, TypeError, ValueError):
+        raise WithdrawalConflict("Invalid retirement fixture scope") from None
+    if (
+        not team_id.int or fixture.identity_id != f"identity--{team_id}"
+        or not all(isinstance(value, UUID) and value.int for value in (
+            fixture.operation_id, fixture.file_id, fixture.rebuild_job_id,
+        ))
+        or not all(type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) for value in (
+            fixture.original_sha256, fixture.manifest_sha256,
+        ))
+    ):
+        raise WithdrawalConflict("Invalid retirement fixture scope")
+
+    operation, file = lock_withdrawal_scope(
+        fixture.operation_id, fixture.file_id,
+        identity_id=fixture.identity_id, original_sha256=fixture.original_sha256,
+    )
+    operation = ReportWithdrawal.objects.select_for_update().get(pk=operation.pk)
+    scope = {
+        "operation_id": str(operation.pk),
+        "file_id": str(file.pk),
+        "report_id": file.report_id,
+        "identity_id": operation.identity_id,
+        "original_sha256": operation.original_sha256,
+        "rebuild_job_id": str(fixture.rebuild_job_id),
+    }
+    manifest_scope = {"scope": "staged_core_replacements_only", **scope}
+    if (
+        operation.phase != ReportWithdrawal.Phase.REBUILDING
+        or operation.completed_at is not None
+        or file.obstracts_post_id is not None
+        or operation.rebuild_job_id != fixture.rebuild_job_id
+        or not _staged_manifest_matches(operation.replacement_manifest, manifest_scope, fixture.manifest_sha256)
+    ):
+        raise WithdrawalConflict("Retirement fixture does not match the quarantined generation")
+
+    operation.rebuild_job = Job.objects.select_for_update().filter(pk=fixture.rebuild_job_id).first()
+    if not _verified_red_graph(operation, file):
+        raise WithdrawalConflict("A verified RED rebuild is required for the retirement fixture")
+    return {
+        **scope,
+        "publication_generation": str(operation.pk),
+        "team_id": str(team_id),
+        "core_manifest_sha256": fixture.manifest_sha256,
+    }
 
 
 def _validate(observation):
@@ -90,10 +171,7 @@ def _record_retirement_observation(observation):
         or operation.completed_at is not None
         or operation.rebuild_job_id != observation.rebuild_job_id
         or operation.created_at > observation.verified_at
-        or not isinstance(manifest, dict)
-        or not manifest.get("assets")
-        or any(manifest.get(key) != value for key, value in scope.items())
-        or canonical_digest(manifest) != observation.manifest_sha256
+        or not _staged_manifest_matches(manifest, scope, observation.manifest_sha256)
         or not _verified_red_graph(operation, file)
     ):
         raise WithdrawalConflict("Retirement evidence does not match the quarantined generation")
