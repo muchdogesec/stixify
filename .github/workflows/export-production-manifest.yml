@@ -1,0 +1,72 @@
+name: Export an exact attested Core production manifest
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_digest:
+        description: Exact existing production image digest
+        type: string
+        required: true
+      source_revision:
+        description: Exact commit attested by the production image build
+        type: string
+        required: true
+
+permissions:
+  attestations: read
+  contents: read
+  packages: read
+
+jobs:
+  export:
+    if: github.repository == 'muchdogesec/stixify' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      IMAGE: ghcr.io/muchdogesec/stixify_web_production
+      IMAGE_DIGEST: ${{ inputs.image_digest }}
+      SOURCE_REVISION: ${{ inputs.source_revision }}
+    steps:
+      - name: Check exact release pins
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Capture and verify the exact original production manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          manifest="$RUNNER_TEMP/core-production-manifest.json"
+          (
+            ulimit -f 128
+            docker buildx imagetools inspect --raw "$IMAGE@$IMAGE_DIGEST" > "$manifest"
+          )
+          [[ $(wc -c < "$manifest") -le 65536 ]]
+          [[ "sha256:$(sha256sum "$manifest" | cut -d ' ' -f 1)" == "$IMAGE_DIGEST" ]]
+          jq -e '.schemaVersion == 2 and (.mediaType == "application/vnd.oci.image.index.v1+json"
+            or .mediaType == "application/vnd.oci.image.manifest.v1+json"
+            or .mediaType == "application/vnd.docker.distribution.manifest.list.v2+json"
+            or .mediaType == "application/vnd.docker.distribution.manifest.v2+json")' "$manifest" >/dev/null
+          gh attestation verify "$manifest" --repo muchdogesec/stixify \
+            --signer-workflow muchdogesec/stixify/.github/workflows/deploy-production-image.yml \
+            --source-ref refs/heads/main --source-digest "$SOURCE_REVISION" --deny-self-hosted-runners --format json |
+          jq -e --arg image "$IMAGE" --arg digest "${IMAGE_DIGEST#sha256:}" \
+            'any(.[].verificationResult.statement.subject[]; .name == $image and .digest.sha256 == $digest)' >/dev/null
+
+      - name: Store the verified manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-production-manifest
+          path: ${{ runner.temp }}/core-production-manifest.json
+          if-no-files-found: error
+          retention-days: 14
