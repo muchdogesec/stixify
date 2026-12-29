@@ -15,6 +15,7 @@ from file2txt.parsers.marker_file_parser import MarkerAPIError
 from openai import NotFoundError
 from requests.exceptions import Timeout as RequestTimeout
 from txt2stix.ai_extractor.usage import collect_provider_usage
+from txt2stix.retriever import attack_versions
 from txt2stix.utils import Txt2StixData
 
 from stixify.web import models
@@ -178,6 +179,15 @@ def _replay_obstracts(processor, file):
     profile.ai_create_attack_flow = bool(data.attack_flow)
     profile.ai_create_attack_navigator_layer = False
     items = [item for group in (data.extractions or {}).values() for item in group]
+    extracted = {}
+    for item in items:
+        key = item.get("id")
+        if not isinstance(key, str) or not key or key in extracted:
+            raise ValueError("Invalid saved Obstracts extraction ID")
+        extracted[key] = item
+    # txt2stix clears previous errors and tries each observable again. Keep
+    # the distinction between missing source objects and new replay failures.
+    source_errors = {key: item["error"] for key, item in extracted.items() if item.get("error")}
     profile.extractions = sorted({item["type"] for item in items})
     processor.profile = profile
     # The library's relationship loop logs the payload and ignores errors.
@@ -188,11 +198,15 @@ def _replay_obstracts(processor, file):
     # comments and versions, including layers saved without a flow.
     layers = data.navigator_layer
     domains = set()
+    versions = {}
     for layer in layers or []:
         domain = layer.get("domain")
         if domain not in {"enterprise-attack", "ics-attack", "mobile-attack"} or domain in domains:
             raise ValueError("Invalid saved Navigator domain")
         domains.add(domain)
+        version = layer.get("versions", {}).get("attack")
+        if version is not None:
+            versions[domain.removesuffix("-attack")] = version
         if not isinstance(layer.get("techniques"), list) or any(
             not isinstance(item, dict) or not isinstance(item.get("techniqueID"), str)
             for item in layer["techniques"]
@@ -201,7 +215,10 @@ def _replay_obstracts(processor, file):
         metadata = [m for m in layer.get("metadata", []) if m.get("name") != "report_id"]
         layer["metadata"] = [*metadata, {"name": "report_id", "value": file.report_id}]
     data.relationships = {}
-    processor.txt2stix(data, strict=True)
+    # Match techniques and tactics to the original taxonomy. For example,
+    # an 18.0 defense-evasion selection cannot be validated against 19.1.
+    with attack_versions(versions):
+        processor.txt2stix(data, strict=True)
     data.relationships = saved
     if layers is not None:
         data.navigator_layer = layers
@@ -209,16 +226,36 @@ def _replay_obstracts(processor, file):
         raise ValueError("Unable to replay saved ATT&CK artifacts")
     bundler = processor.bundler
     ids = {obj["id"] for obj in bundler.bundle.objects}
-    extracted = {item["id"] for item in items}
+    unresolved = set()
+    for key, item in extracted.items():
+        if item.get("error"):
+            if key not in source_errors or key in bundler.id_map:
+                raise ValueError("Unable to rebuild saved Obstracts objects")
+            item["error"] = source_errors[key]
+            unresolved.add(key)
+        elif key not in bundler.id_map:
+            raise ValueError("Missing replayed Obstracts object")
+
+    skipped = 0
     for relation in (saved or {}).get("relationships", []):
-        endpoints = [relation["source_ref"], relation["target_ref"]]
+        endpoints = (relation["source_ref"], relation["target_ref"])
         for key in endpoints:
+            if key in unresolved:
+                continue
             refs = bundler.id_map.get(key)
             if key not in extracted or not refs or not ids.issuperset(refs):
                 raise ValueError("Unresolved saved Obstracts relationship")
+        # The source bundler omitted these edges. Preserve the saved row in
+        # the analysis, but never invent a graph endpoint for a failed item.
+        if unresolved.intersection(endpoints):
+            skipped += 1
+            continue
         bundler.add_ai_relationship(relation)
-    if any(item.get("error") for item in items):
-        raise ValueError("Unable to rebuild saved Obstracts objects")
+    if unresolved:
+        logging.warning(
+            "Obstracts replay retained source errors file=%s unresolved_items=%d omitted_edges=%d",
+            file.id, len(unresolved), skipped,
+        )
 
 
 def _process_file(processor, job, file):

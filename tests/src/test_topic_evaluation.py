@@ -83,7 +83,7 @@ def test_reviewed_preview_compares_bounded_fits_on_the_same_public_snapshot():
     pairs = parse((ids[0], ids[1], "same_incident"), (ids[0], ids[2], "different_incident"))
     with (
         patch("stixify.classifier.tasks._public_topic_inputs", return_value=(ids, vectors)) as inputs,
-        patch("stixify.classifier.tasks.hdbscan.HDBSCAN") as fit,
+        patch("hdbscan.HDBSCAN") as fit,
         patch("stixify.classifier.tasks._label_cluster") as provider,
     ):
         fit.return_value.fit_predict.side_effect = [[-1, -1, 0, 0], [0, 0, 0, 0], [0, 0, 1, 1], [0, 0, 1, 1]]
@@ -362,3 +362,25 @@ def test_apt_mentions_and_actor_aliases_do_not_override_the_label_model(monkeypa
         "APT-C-36 campaign | Vendor-style identifier does not match the numbered APT pattern.",
     ])["label"] == "Transparent Tribe"
     create.assert_called_once()
+
+
+def test_incremental_clustering_predicts_after_loading_hdbscan_on_demand():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from stixify.classifier import tasks
+
+    embeddings = MagicMock()
+    embeddings.count.return_value = 1
+    embeddings.__iter__.return_value = iter([SimpleNamespace(embedding=[1.0, 0.0])])
+    saved = {"clusterer": object(), "label_to_cluster_id": {}}
+    with (
+        patch.object(tasks, "Cluster"),
+        patch.object(tasks, "_new_public_embeddings", return_value=embeddings),
+        patch("hdbscan.approximate_predict", return_value=([-1], [0.0])) as predict,
+    ):
+        tasks._run_incremental_clustering("unused", saved, workers=1)
+
+    predict.assert_called_once()
+    assert predict.call_args.args[0] is saved["clusterer"]
+    assert predict.call_args.args[1].tolist() == [[1.0, 0.0]]
