@@ -435,7 +435,9 @@ pyasn1==0.6.5
 pyasn1-modules==0.4.2
     # via google-auth
 pycountry==26.2.16
-    # via schwifty
+    # via
+    #   schwifty
+    #   txt2stix
 pycparser==3.0
     # via cffi
 pydantic==2.12.5
