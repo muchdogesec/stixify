@@ -30,8 +30,10 @@ jobs:
       - name: Check exact release pins
         run: |
           set -euo pipefail
-          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          [[ "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ || ! "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Expected an exact production digest and source revision.' >&2
+            exit 1
+          fi
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -47,21 +49,32 @@ jobs:
           set -euo pipefail
           umask 077
           manifest="$RUNNER_TEMP/core-production-manifest.json"
-          (
+          if ! (
             ulimit -f 128
             docker buildx imagetools inspect --raw "$IMAGE@$IMAGE_DIGEST" > "$manifest"
-          )
-          [[ $(wc -c < "$manifest") -le 65536 ]]
-          [[ "sha256:$(sha256sum "$manifest" | cut -d ' ' -f 1)" == "$IMAGE_DIGEST" ]]
-          jq -e '.schemaVersion == 2 and (.mediaType == "application/vnd.oci.image.index.v1+json"
+          ); then
+            echo 'The exact Core production manifest could not be read.' >&2
+            exit 1
+          fi
+          if [[ $(wc -c < "$manifest") -gt 65536 || "sha256:$(sha256sum "$manifest" | cut -d ' ' -f 1)" != "$IMAGE_DIGEST" ]]; then
+            echo 'Manifest size or digest differs from the approved image.' >&2
+            exit 1
+          fi
+          if ! jq -e '.schemaVersion == 2 and (.mediaType == "application/vnd.oci.image.index.v1+json"
             or .mediaType == "application/vnd.oci.image.manifest.v1+json"
             or .mediaType == "application/vnd.docker.distribution.manifest.list.v2+json"
-            or .mediaType == "application/vnd.docker.distribution.manifest.v2+json")' "$manifest" >/dev/null
-          gh attestation verify "$manifest" --repo muchdogesec/stixify \
+            or .mediaType == "application/vnd.docker.distribution.manifest.v2+json")' "$manifest" >/dev/null; then
+            echo 'The manifest has an unexpected format.' >&2
+            exit 1
+          fi
+          if ! gh attestation verify "$manifest" --repo muchdogesec/stixify \
             --signer-workflow muchdogesec/stixify/.github/workflows/deploy-production-image.yml \
             --source-ref refs/heads/main --source-digest "$SOURCE_REVISION" --deny-self-hosted-runners --format json |
           jq -e --arg image "$IMAGE" --arg digest "${IMAGE_DIGEST#sha256:}" \
-            'any(.[].verificationResult.statement.subject[]; .name == $image and .digest.sha256 == $digest)' >/dev/null
+            'any(.[].verificationResult.statement.subject[]; .name == $image and .digest.sha256 == $digest)' >/dev/null; then
+            echo 'The original Core production attestation could not be verified.' >&2
+            exit 1
+          fi
 
       - name: Store the verified manifest
         uses: actions/upload-artifact@v4
