@@ -26,6 +26,7 @@ from .evaluation import (
     completed_original_import, public_embeddings, public_input_eligibility, reviewed_shortlist_ranks, score_reviewed_pairs,
 )
 from .models import DocumentEmbedding, Cluster, TopicContinuation, published_topics
+from .publication import lock_topic_publication, topic_catalogue_snapshot
 
 
 PUBLIC_LEVELS = (TLP_Levels.CLEAR, TLP_Levels.GREEN)
@@ -186,10 +187,11 @@ def _topic_label_samples(groups):
 
 
 def _topic_review_checkpoint(
-    ids, groups, samples, min_cluster_size, reviewed_selection=None, reviewed_exclusions=(),
+    ids, groups, samples, min_cluster_size, reviewed_selection=None, reviewed_exclusions=(), *,
+    catalogue=None,
 ):
     payload = {
-        "version": 3,
+        "version": 4,
         "label_model": settings.CLASSIFIER_LABEL_MODEL,
         "label_instructions": TOPIC_LABEL_INSTRUCTIONS,
         "embedding_ids": sorted(map(str, ids)),
@@ -199,6 +201,7 @@ def _topic_review_checkpoint(
         "min_cluster_size": min_cluster_size,
         "reviewed_selection": reviewed_selection,
         "label_call_limit": settings.CLASSIFIER_MAX_LABEL_CALLS,
+        "catalogue": catalogue,
     }
     if reviewed_exclusions:
         payload["reviewed_exclusions"] = sorted(map(str, reviewed_exclusions))
@@ -334,6 +337,7 @@ def preview_topic_clusters(
 ):
     if reviewed_exclusions and not reviewed_selection:
         raise ValueError("Report exclusions require a reviewed topic selection.")
+    catalogue = topic_catalogue_snapshot()
     ids, vectors = _public_topic_inputs()
     if reviewed_selection:
         min_cluster_size = 2
@@ -345,6 +349,7 @@ def preview_topic_clusters(
     samples = _topic_label_samples(groups)
     result["review_checkpoint"] = _topic_review_checkpoint(
         ids, groups, samples, min_cluster_size, reviewed_selection, reviewed_exclusions,
+        catalogue=catalogue,
     )
     if reviewed_exclusions:
         result["reviewed_excluded_report_ids"] = sorted(map(str, reviewed_exclusions))
@@ -415,6 +420,7 @@ def _run_full_clustering(
     review_checkpoint=None, reviewed_selection=None, reviewed_exclusions=(),
 ):
     """Fit HDBSCAN on public embeddings, persist model, recreate clusters."""
+    previous_catalogue = topic_catalogue_snapshot()
     if reviewed_selection:
         min_cluster_size = 2
         ids, vectors = _public_topic_inputs()
@@ -438,6 +444,7 @@ def _run_full_clustering(
     samples = _topic_label_samples(label_to_members)
     if review_checkpoint and review_checkpoint != _topic_review_checkpoint(
         ids, label_to_members, samples, min_cluster_size, reviewed_selection, reviewed_exclusions,
+        catalogue=previous_catalogue,
     ):
         raise RuntimeError("Public topic candidates changed after review. Run the preview again.")
     labels = _label_samples(samples, workers, should_cancel)
@@ -445,6 +452,9 @@ def _run_full_clustering(
     # Build the replacement only after all labels are ready. A report may have
     # become restricted while the provider was processing public samples.
     with transaction.atomic():
+        lock_topic_publication()
+        if topic_catalogue_snapshot() != previous_catalogue:
+            raise RuntimeError("Topic catalogue changed during labeling. Run the preview again.")
         if should_cancel and should_cancel():
             raise ClusteringCancelled("clustering cancelled before publication")
         if public_embeddings().filter(pk__in=ids).count() != len(ids):
@@ -452,6 +462,7 @@ def _run_full_clustering(
         if review_checkpoint and review_checkpoint != _topic_review_checkpoint(
             public_embeddings().values_list("pk", flat=True), label_to_members,
             _topic_label_samples(label_to_members), min_cluster_size, reviewed_selection, reviewed_exclusions,
+            catalogue=previous_catalogue,
         ):
             raise RuntimeError("Public topic inputs changed during labeling. Run the preview again.")
         old_cluster_ids = list(Cluster.objects.values_list("pk", flat=True))
@@ -540,6 +551,8 @@ def _new_public_embeddings(since):
 
 def _run_incremental_clustering(model_path: str, saved: dict, workers: int, should_cancel=None):
     """Assign new embeddings to existing clusters using approximate_predict."""
+    if settings.REQUIRE_TOPIC_REVIEW_CHECKPOINT or saved.get("reviewed_selection"):
+        raise ValueError("Reviewed topics require a new preview before membership changes.")
     last_cluster = Cluster.objects.filter(public_member_count__isnull=False).order_by("-created_at").first()
 
     new_qs = _new_public_embeddings(last_cluster.created_at if last_cluster else None)

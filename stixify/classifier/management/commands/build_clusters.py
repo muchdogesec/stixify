@@ -6,6 +6,7 @@ from django.core.management.base import BaseCommand, CommandError
 
 from stixify.classifier import tasks
 from stixify.classifier.evaluation import parse_reviewed_pairs, public_review_evidence
+from stixify.classifier.reviewed_append import reviewed_topic_append
 import json
 
 import logging
@@ -45,7 +46,19 @@ class Command(BaseCommand):
         )
         parser.add_argument(
             "--review-checkpoint",
-            help="Require the full rebuild to match this public preview digest.",
+            help="Require publication to match this approved public preview digest.",
+        )
+        parser.add_argument(
+            "--append-candidate", type=int,
+            help="Review or add one disjoint candidate by its one-based reviewed shortlist position.",
+        )
+        parser.add_argument(
+            "--append-label",
+            help="Curator-approved label for the new topic. No label provider is called.",
+        )
+        parser.add_argument(
+            "--append-description", default="",
+            help="Curator-approved description for the new topic.",
         )
         parser.add_argument(
             "--workers",
@@ -56,6 +69,11 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         review_checkpoint = options["review_checkpoint"]
+        if options["append_candidate"] is not None:
+            self.handle_append(review_checkpoint, options)
+            return
+        if options["append_label"] is not None or options["append_description"]:
+            raise CommandError("Append text requires --append-candidate.")
         if review_checkpoint is not None and (
             options["preview"] or not options["force"] or not re.fullmatch(r"[0-9a-f]{64}", review_checkpoint)
         ):
@@ -103,3 +121,24 @@ class Command(BaseCommand):
             reviewed_exclusions=reviewed_exclusions,
         )
         self.stdout.write(self.style.SUCCESS("Done."))
+
+    def handle_append(self, review_checkpoint, options):
+        if options["force"] or options["evaluation_file"] or options["review_evidence"]:
+            raise CommandError("Topic append cannot rebuild or export review evidence.")
+        if options["preview"]:
+            if review_checkpoint is not None:
+                raise CommandError("Supply a topic append checkpoint only when publishing.")
+        elif not re.fullmatch(r"[0-9a-f]{64}", review_checkpoint or ""):
+            raise CommandError("Topic append publication requires its approved preview checkpoint.")
+        try:
+            result = reviewed_topic_append(
+                candidate_number=options["append_candidate"],
+                label=options["append_label"],
+                description=options["append_description"],
+                reviewed_selection=options["reviewed_selection"],
+                reviewed_exclusions=options["exclude_reviewed_report"],
+                review_checkpoint=review_checkpoint,
+            )
+        except (ValueError, RuntimeError) as error:
+            raise CommandError(str(error)) from error
+        self.stdout.write(json.dumps(result))
