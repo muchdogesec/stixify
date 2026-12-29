@@ -82,7 +82,7 @@ def test_beat_app_does_not_load_django_or_worker_dependencies():
     )
 
 
-def test_celery_imports_preload_worker_dependencies():
+def test_celery_registers_tasks_without_loading_clustering_or_csv_libraries():
     _run_in_clean_process(
         """
         import sys
@@ -97,5 +97,7 @@ def test_celery_imports_preload_worker_dependencies():
         assert "stixify.classifier.tasks" in sys.modules
         assert "txt2stix" in sys.modules
         assert "joblib" in sys.modules
+        for module in ("pandas", "hdbscan", "sklearn", "scipy"):
+            assert module not in sys.modules, module
         """
     )

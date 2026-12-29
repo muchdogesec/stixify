@@ -9,7 +9,6 @@ from typing import List
 
 import numpy as np
 from .utils import _openai_client
-import hdbscan
 import joblib
 
 from celery import shared_task
@@ -146,6 +145,10 @@ def _public_topic_inputs():
 def _fit_topic_groups(ids, vectors, min_cluster_size, *, min_samples=None, selection="eom", prediction_data=True):
     if len(ids) < min_cluster_size:
         return None, {}
+
+    # Celery also registers these tasks on replay and completion workers.
+    # Keep the clustering stack out of workers that never fit or predict.
+    import hdbscan
 
     clusterer = hdbscan.HDBSCAN(
         min_cluster_size=min_cluster_size,
@@ -550,6 +553,8 @@ def _run_incremental_clustering(model_path: str, saved: dict, workers: int, shou
 
     if should_cancel and should_cancel():
         raise ClusteringCancelled("clustering cancelled before incremental predict")
+
+    import hdbscan
 
     clusterer: hdbscan.HDBSCAN = saved["clusterer"]
     label_to_cluster_id: dict[int, str] = saved["label_to_cluster_id"]

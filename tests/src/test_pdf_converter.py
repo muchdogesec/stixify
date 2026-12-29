@@ -11,6 +11,14 @@ from dogesec_commons.stixifier.stixifier import StixifyProcessor
 
 from stixify.worker import pdf_converter
 
+
+@pytest.mark.parametrize("encoding", ["utf-8", "cp1252"])
+def test_read_csv_loads_pandas_on_demand(tmp_path, encoding):
+    source = tmp_path / "report.csv"
+    source.write_text("name,score\ncafé,12\n", encoding=encoding)
+    assert pdf_converter.read_csv(source).to_dict("records") == [{"name": "café", "score": 12}]
+
+
 @pytest.mark.parametrize(
     'file',
     [

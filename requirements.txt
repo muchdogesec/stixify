@@ -435,7 +435,9 @@ pyasn1==0.6.5
 pyasn1-modules==0.4.2
     # via google-auth
 pycountry==26.2.16
-    # via schwifty
+    # via
+    #   schwifty
+    #   txt2stix
 pycparser==3.0
     # via cffi
 pydantic==2.12.5
@@ -612,7 +614,7 @@ tqdm==4.67.3
     #   transformers
 transformers==4.57.6
     # via llama-index-llms-openai-like
-txt2stix[llms]==1.8.33
+txt2stix[llms]==1.8.35
     # via
     #   -r requirements.in
     #   dogesec-commons

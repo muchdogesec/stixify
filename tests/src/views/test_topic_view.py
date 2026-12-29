@@ -454,7 +454,7 @@ def test_topic_preview_counts_candidates_without_publishing_or_labelling(setting
     settings.CLASSIFIER_MAX_LABEL_CALLS = 1
     before = Cluster.objects.count()
     with (
-        patch("stixify.classifier.tasks.hdbscan.HDBSCAN") as hdbscan,
+        patch("hdbscan.HDBSCAN") as hdbscan,
         patch("stixify.classifier.tasks._label_cluster") as provider,
     ):
         hdbscan.return_value.fit_predict.return_value = [0, -1]
@@ -476,7 +476,7 @@ def test_review_checkpoint_rejects_changed_samples_before_provider(settings, tmp
     _, _, data = posts_with_clusters
     before = set(Cluster.objects.values_list("pk", flat=True))
     with (
-        patch("stixify.classifier.tasks.hdbscan.HDBSCAN") as hdbscan,
+        patch("hdbscan.HDBSCAN") as hdbscan,
         patch("stixify.classifier.tasks._label_samples") as labels,
     ):
         hdbscan.return_value.fit_predict.return_value = [0, 0]
@@ -497,7 +497,7 @@ def test_topic_build_keeps_previous_topics_when_label_budget_is_exceeded(setting
     settings.CLASSIFIER_MAX_LABEL_CALLS = 0
     before = Cluster.objects.count()
     with (
-        patch("stixify.classifier.tasks.hdbscan.HDBSCAN") as hdbscan,
+        patch("hdbscan.HDBSCAN") as hdbscan,
         patch("stixify.classifier.tasks._label_cluster") as provider,
     ):
         hdbscan.return_value.fit_predict.return_value = [0, 0]

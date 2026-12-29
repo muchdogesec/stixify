@@ -1068,9 +1068,11 @@ def test_obstracts_replays_saved_object_without_provider_or_conversion(stixify_j
     file.markdown_file.save("source.md", ContentFile(b"Saved IP 192.0.2.1"))
     file.txt2stix_data = {"extractions": {"pattern": [
         {"type": "pattern_ipv4_address_only", "value": "192.0.2.1", "id": "ex_0"},
-        {"type": "pattern_ipv4_address_only", "value": "192.0.2.2", "id": "ex_1"},
+        {"type": "pattern_ipv4_address_only", "value": "192.0.2.2", "id": "ex_1", "error": "old error"},
+        {"type": "pattern_ipv4_address_only", "value": "", "id": "ex_2", "error": "source failure"},
     ]}, "relationships": {"relationships": [
-        {"source_ref": "ex_0", "target_ref": "ex_1", "relationship_type": "related-to"}
+        {"source_ref": "ex_0", "target_ref": "ex_1", "relationship_type": "related-to"},
+        {"source_ref": "ex_0", "target_ref": "ex_2", "relationship_type": "related-to"}
     ]}}
     file.save()
     file.txt2stix_data["navigator_layer"] = [{
@@ -1104,6 +1106,10 @@ def test_obstracts_replays_saved_object_without_provider_or_conversion(stixify_j
             assert source.read() == b"Saved IP 192.0.2.1"
         assert file.profile.ai_create_attack_flow
         assert file.txt2stix_data["relationships"]["relationships"][0]["target_ref"] == "ex_1"
+        assert file.txt2stix_data["relationships"]["relationships"][1]["target_ref"] == "ex_2"
+        items = file.txt2stix_data["extractions"]["pattern"]
+        assert not items[1].get("error")
+        assert items[2]["error"] == "source failure"
         layer, = file.txt2stix_data["navigator_layer"]
         assert layer["metadata"] == [{"name": "report_id", "value": file.report_id}]
         assert layer["techniques"][0]["score"] == 74
@@ -1178,3 +1184,56 @@ def test_obstracts_rejects_unresolved_relationship(stixify_file):
     with pytest.raises(ValueError, match="Unresolved"):
         _replay_obstracts(processor, stixify_file)
     processor.bundler.add_ai_relationship.assert_not_called()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("version", ["18.0", "19.1"])
+def test_obstracts_validates_flow_against_saved_taxonomy(stixify_file, monkeypatch, version):
+    from txt2stix.attack_flow import get_techniques_from_extracted_objects, validate_flow_references
+    from txt2stix.retriever import STIXObjectRetriever
+    from stixify.worker.process_post import _replay_obstracts
+
+    monkeypatch.setenv("CTIBUTLER_BASE_URL", "https://example.invalid")
+    client = STIXObjectRetriever()
+    stixify_file.markdown_file.save("source.md", ContentFile(b"Saved evidence"))
+    stixify_file.txt2stix_data = {
+        "extractions": {"ai": [{"type": "ai_mitre_attack_enterprise", "value": "T1027", "id": "ex_0"}]},
+        "navigator_layer": [{
+            "domain": "enterprise-attack", "versions": {"attack": version},
+            "techniques": [{"techniqueID": "T1027", "tactic": "defense-evasion"}],
+        }],
+        "attack_flow": {
+            "success": True, "tactic_selection": [["T1027", "defense-evasion"]],
+            "items": [{"position": 0, "name": "Observed action", "description": "Saved evidence",
+                       "attack_technique_id": "T1027"}],
+        },
+    }
+
+    def catalog(endpoint, query_params):
+        assert query_params == {"attack_version": version}
+        tactic = "defense-evasion" if version == "18.0" else "stealth"
+        if "attack_type=Tactic" in endpoint:
+            return [{"x_mitre_shortname": tactic, "external_references": [{"external_id": "TA0005"}]}]
+        return [{
+            "type": "attack-pattern", "name": "Obfuscated Files or Information",
+            "external_references": [{"source_name": "mitre-attack", "external_id": "T1027"}],
+            "x_mitre_domains": ["enterprise-attack"],
+            "kill_chain_phases": [{"kill_chain_name": "mitre-attack", "phase_name": tactic}],
+        }]
+
+    def rebuild(data, *, strict):
+        assert strict
+        tactics = {"enterprise-attack": client.get_attack_tactics("enterprise")}
+        techniques = get_techniques_from_extracted_objects(client.get_attack_object("enterprise", "T1027"), tactics)
+        data.attack_flow = validate_flow_references(data.attack_flow, techniques, tactics)
+
+    processor = MagicMock()
+    processor.profile = stixify_file.profile
+    processor.txt2stix.side_effect = rebuild
+    processor.bundler.id_map = {"ex_0": ["technique"]}
+    with patch.object(client, "_retrieve_objects", side_effect=catalog):
+        if version == "18.0":
+            _replay_obstracts(processor, stixify_file)
+        else:
+            with pytest.raises(ValueError, match="saved ATT&CK"):
+                _replay_obstracts(processor, stixify_file)
