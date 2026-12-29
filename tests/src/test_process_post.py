@@ -1237,3 +1237,32 @@ def test_obstracts_validates_flow_against_saved_taxonomy(stixify_file, monkeypat
         else:
             with pytest.raises(ValueError, match="saved ATT&CK"):
                 _replay_obstracts(processor, stixify_file)
+
+
+@pytest.mark.django_db
+def test_obstracts_retries_only_catalog_read(stixify_file):
+    from requests import Response
+    from txt2stix.retriever import STIXObjectRetriever
+    from stixify.worker.process_post import _replay_obstracts
+
+    stixify_file.markdown_file.save("source.md", ContentFile(b"Example"))
+    stixify_file.txt2stix_data = {"extractions": {}}
+    processor = MagicMock()
+    processor.profile = stixify_file.profile
+    client = STIXObjectRetriever("vulmatch")
+    unavailable, restored = Response(), Response()
+    unavailable.status_code = 503
+    restored.status_code = 200
+    restored._content = b'{"objects":[],"total_results_count":0}'
+
+    def rebuild(data, *, strict):
+        assert strict
+        assert client.get_cve_objects(["CVE-2026-12345"]) == {}
+
+    processor.txt2stix.side_effect = rebuild
+    with patch.object(client.session, "get", side_effect=[unavailable, restored]) as get, \
+            patch("txt2stix.catalog_retry.time.sleep") as sleep:
+        _replay_obstracts(processor, stixify_file)
+    assert get.call_count == 2
+    sleep.assert_called_once_with(3)
+    processor.txt2stix.assert_called_once()

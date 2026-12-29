@@ -15,6 +15,7 @@ from file2txt.parsers.marker_file_parser import MarkerAPIError
 from openai import NotFoundError
 from requests.exceptions import Timeout as RequestTimeout
 from txt2stix.ai_extractor.usage import collect_provider_usage
+from txt2stix.catalog_retry import replay_catalog_retries
 from txt2stix.retriever import attack_versions
 from txt2stix.utils import Txt2StixData
 
@@ -217,7 +218,7 @@ def _replay_obstracts(processor, file):
     data.relationships = {}
     # Match techniques and tactics to the original taxonomy. For example,
     # an 18.0 defense-evasion selection cannot be validated against 19.1.
-    with attack_versions(versions):
+    with attack_versions(versions), replay_catalog_retries():
         processor.txt2stix(data, strict=True)
     data.relationships = saved
     if layers is not None:
