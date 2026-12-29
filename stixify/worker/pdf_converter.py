@@ -9,7 +9,6 @@ from time import monotonic
 import sys
 from celery.exceptions import SoftTimeLimitExceeded
 from mistune import markdown
-import pandas as pd
 from PIL import Image
 
 
@@ -66,6 +65,8 @@ def read_csv(input_file: Path) -> str:
     Reads the CSV file and returns its content as a pandas DataFrame. Tries multiple encodings.
     Raises an ExceptionGroup if none of the encodings work.
     """
+    import pandas as pd
+
     encodings = ["utf-8", "utf-8-sig", "cp1252", "latin1"]
     errors: list[UnicodeDecodeError] = []
 
