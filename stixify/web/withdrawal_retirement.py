@@ -71,6 +71,11 @@ def _resolve_retirement_producer_scope(fixture):
     This is an in-process check only. The producer owns approval and obtains
     the fixture from its protected registry. The read confers no receipt authority.
     """
+    _, scope = _lock_retirement_producer_scope(fixture)
+    return scope
+
+
+def _lock_retirement_producer_scope(fixture):
     from stixify.web.models import Job
 
     if type(fixture) is not ApprovedRetirementFixture:
@@ -116,7 +121,7 @@ def _resolve_retirement_producer_scope(fixture):
     operation.rebuild_job = Job.objects.select_for_update().filter(pk=fixture.rebuild_job_id).first()
     if not _verified_red_graph(operation, file):
         raise WithdrawalConflict("A verified RED rebuild is required for the retirement fixture")
-    return {
+    return operation, {
         **scope,
         "publication_generation": str(operation.pk),
         "team_id": str(team_id),
@@ -175,12 +180,50 @@ def _record_retirement_observation(observation):
         or not _verified_red_graph(operation, file)
     ):
         raise WithdrawalConflict("Retirement evidence does not match the quarantined generation")
+    receipt = _canonical_retirement_receipt(operation, file.report_id, observation)
+    if operation.retirement_receipt is None:
+        operation.retirement_receipt = receipt
+        operation.save(update_fields=["retirement_receipt"])
+    elif operation.retirement_receipt != receipt:
+        raise WithdrawalConflict("Retirement evidence differs from the recorded receipt")
+    return receipt["sha256"]
+
+
+@transaction.atomic
+def _build_retirement_receipt(observation, *, fixture):
+    """Compute the candidate receipt using the approved held Core scope.
+
+    The returned receipt is a candidate for independent attestation. This
+    read-only helper does not persist observations or establish authority.
+    """
+    _validate(observation)
+    if type(fixture) is not ApprovedRetirementFixture:
+        raise WithdrawalConflict("An approved internal retirement fixture is required")
+    if (
+        observation.operation_id != fixture.operation_id
+        or observation.file_id != fixture.file_id
+        or observation.identity_id != fixture.identity_id
+        or observation.rebuild_job_id != fixture.rebuild_job_id
+        or observation.original_sha256 != fixture.original_sha256
+        or observation.manifest_sha256 != fixture.manifest_sha256
+    ):
+        raise WithdrawalConflict("Retirement evidence does not match the approved fixture")
+    operation, scope = _lock_retirement_producer_scope(fixture)
+    if operation.created_at > observation.verified_at:
+        raise WithdrawalConflict("Retirement evidence predates the approved fixture")
+    receipt = _canonical_retirement_receipt(operation, scope["report_id"], observation)
+    if operation.retirement_receipt is not None and operation.retirement_receipt != receipt:
+        raise WithdrawalConflict("Retirement evidence differs from the recorded receipt")
+    return receipt
+
+
+def _canonical_retirement_receipt(operation, report_id, observation):
     payload = {
         "protocol": "provider-retirement-v1",
         "operation_id": str(operation.pk),
         "publication_generation": str(operation.pk),
-        "file_id": str(file.pk),
-        "report_id": file.report_id,
+        "file_id": str(operation.file_id),
+        "report_id": report_id,
         "identity_id": operation.identity_id,
         "original_sha256": operation.original_sha256,
         "rebuild_job_id": str(operation.rebuild_job_id),
@@ -196,14 +239,7 @@ def _record_retirement_observation(observation):
         "writer_cutoff_at": observation.writer_cutoff_at.astimezone(UTC).isoformat(),
         "verified_at": observation.verified_at.astimezone(UTC).isoformat(),
     }
-    digest = canonical_digest(payload)
-    receipt = {**payload, "sha256": digest}
-    if operation.retirement_receipt is None:
-        operation.retirement_receipt = receipt
-        operation.save(update_fields=["retirement_receipt"])
-    elif operation.retirement_receipt != receipt:
-        raise WithdrawalConflict("Retirement evidence differs from the recorded receipt")
-    return digest
+    return {**payload, "sha256": canonical_digest(payload)}
 
 
 def _provider_observation_is_authoritative(operation, receipt):
