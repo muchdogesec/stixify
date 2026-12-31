@@ -549,3 +549,95 @@ def test_retirement_producer_detects_manifest_drift_and_invalid_red_rebuild(prod
     models.ReportWithdrawal.objects.filter(pk=operation.pk).update(phase=models.ReportWithdrawal.Phase.COMPLETED)
     with pytest.raises(WithdrawalConflict, match="quarantined generation"):
         _resolve_retirement_producer_scope(pin)
+
+
+@pytest.fixture
+def producer_observation(producer_fixture):
+    from django.utils import timezone
+
+    from stixify.web.withdrawal_retirement import RetirementObservation
+
+    _, _, _, pin, _ = producer_fixture
+    now = timezone.now()
+    return RetirementObservation(
+        operation_id=pin.operation_id, file_id=pin.file_id, identity_id=pin.identity_id,
+        original_sha256=pin.original_sha256, rebuild_job_id=pin.rebuild_job_id,
+        manifest_sha256=pin.manifest_sha256, provider_epoch_sha256="a" * 64,
+        provider_route_evidence_sha256="b" * 64, legacy_inventory_sha256="c" * 64,
+        owner_access_evidence_sha256="d" * 64, hosted_inventory_sha256="1" * 64,
+        hosted_alias_coverage_sha256="2" * 64, verifier_revision="e" * 40,
+        preflight_at=now, writer_cutoff_at=now, verified_at=now,
+    )
+
+
+@pytest.mark.django_db
+def test_build_retirement_receipt_matches_recorder_without_writes_or_authority(
+    producer_fixture, producer_observation, monkeypatch,
+):
+    from dataclasses import replace
+    from datetime import timedelta, timezone
+
+    from stixify.web.withdrawal_retirement import (
+        _build_retirement_receipt, _provider_observation_is_authoritative,
+        _record_retirement_observation, _resolve_retirement_producer_scope, canonical_digest,
+    )
+
+    file, operation, _, pin, _ = producer_fixture
+    scope = _resolve_retirement_producer_scope(pin)
+
+    def unexpected_storage(*args, **kwargs):
+        pytest.fail("The candidate receipt builder contacted archive storage")
+
+    monkeypatch.setattr(file.file.storage, "open", unexpected_storage)
+    monkeypatch.setattr(file.file.storage, "listdir", unexpected_storage)
+    receipt = _build_retirement_receipt(producer_observation, fixture=pin)
+    ref = producer_observation.verified_at.astimezone(timezone(timedelta(hours=5)))
+    assert _build_retirement_receipt(replace(producer_observation, verified_at=ref), fixture=pin) == receipt
+    for field in ("operation_id", "publication_generation", "file_id", "report_id", "identity_id",
+                  "original_sha256", "rebuild_job_id"):
+        assert receipt[field] == scope[field]
+    assert receipt["manifest_sha256"] == scope["core_manifest_sha256"]
+    assert receipt["sha256"] == canonical_digest({key: value for key, value in receipt.items() if key != "sha256"})
+    operation.refresh_from_db()
+    assert operation.retirement_receipt is None and operation.completed_at is None
+    assert operation.phase == models.ReportWithdrawal.Phase.REBUILDING
+    assert not _provider_observation_is_authoritative(operation, receipt)
+    assert _record_retirement_observation(producer_observation) == receipt["sha256"]
+    operation.refresh_from_db()
+    assert operation.retirement_receipt == receipt
+    assert _build_retirement_receipt(producer_observation, fixture=pin) == receipt
+    with pytest.raises(WithdrawalConflict, match="recorded receipt"):
+        _build_retirement_receipt(replace(producer_observation, provider_epoch_sha256="f" * 64), fixture=pin)
+
+
+@pytest.mark.django_db
+def test_build_retirement_receipt_refuses_substitution_and_held_scope_drift(
+    producer_fixture, producer_observation,
+):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from stixify.web.withdrawal_retirement import _build_retirement_receipt
+
+    _, operation, job, pin, graph_checks = producer_fixture
+    for change in (
+        {"operation_id": uuid4()}, {"file_id": uuid4()}, {"rebuild_job_id": uuid4()},
+        {"identity_id": f"identity--{uuid4()}"}, {"original_sha256": "0" * 64},
+        {"manifest_sha256": "0" * 64},
+    ):
+        with pytest.raises(WithdrawalConflict, match="approved fixture"):
+            _build_retirement_receipt(replace(producer_observation, **change), fixture=pin)
+    with pytest.raises(WithdrawalConflict, match="approved internal retirement fixture"):
+        _build_retirement_receipt(producer_observation, fixture=pin.operation_id)
+    assert graph_checks == []
+    before_operation = operation.created_at - timedelta(seconds=1)
+    with pytest.raises(WithdrawalConflict, match="predates"):
+        _build_retirement_receipt(replace(
+            producer_observation, preflight_at=before_operation,
+            writer_cutoff_at=before_operation, verified_at=before_operation,
+        ), fixture=pin)
+    models.Job.objects.filter(pk=job.pk).update(state=models.JobState.PROCESSING)
+    with pytest.raises(WithdrawalConflict, match="verified RED rebuild"):
+        _build_retirement_receipt(producer_observation, fixture=pin)
+    operation.refresh_from_db()
+    assert operation.retirement_receipt is None and operation.completed_at is None
