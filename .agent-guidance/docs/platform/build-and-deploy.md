@@ -35,6 +35,36 @@ within the standing cost policy and must remove it after evidence is captured.
 Never substitute another product's commands without checking the local
 `AGENTS.md`, README, workflow files, and test configuration.
 
+## GitHub Actions usage
+
+- Before pushing, read the workflow triggers and run the relevant lint,
+  build, and tests locally. Batch related fixes and review updates into
+  fewer pushes. Open or update a PR when the changes are ready for remote
+  validation. Coordinate shared branches so agents do not trigger duplicate
+  checks for the same work.
+- Check the current commit's queued, running, and completed checks before
+  dispatching a workflow. Use existing results for the same commit and
+  validation scope. Read failure logs and fix reproducible failures locally.
+  Retry only the failed jobs and their dependencies when a transient failure
+  warrants it and the platform supports that scope. Use a full rerun only
+  when the required evidence cannot be obtained from a narrower run.
+- When changing workflows, remove duplicate coverage across push and PR
+  events, scope expensive jobs to affected code and dependencies, and cancel
+  superseded runs for the same PR where safe. Keep scheduled jobs at the
+  lowest frequency that meets their purpose. Use bounded timeouts, dependency
+  caches, and the smallest runner and matrix that cover supported targets.
+  Confirm that required checks still report for both relevant and irrelevant
+  changes. Protect release, deployment, and migration jobs from cancellation
+  that could leave a partial rollout.
+- During monthly cost reviews and before expanding expensive workflows,
+  check the organization's GitHub billing usage for the current billing
+  period. Use billed minutes and the projected full-period total, rather
+  than run count, against the target of fewer than 50,000 minutes. If the
+  projection reaches the target, identify the highest-usage repositories
+  and workflows, defer optional remote validation, and prioritize removing
+  duplicate work. If billing data is unavailable, flag that gap and
+  distinguish workflow runtime estimates from billed usage.
+
 ## Image publication
 
 Merges/pushes to `main` in each core, web-backend, and frontend repository build

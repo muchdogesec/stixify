@@ -34,6 +34,17 @@ The dogesec blog promises: “Practical posts for cyber threat intelligence and 
 
 Titles should be viral: written to make a practitioner click and share, in plain words, built around the story or the stakes rather than the format or technology ("Who Cooked Europe's Fridges? A Look Back After the Second Wave", not "Europe's Supermarket Fridge Attacks as STIX: Eight Reports, One Graph"). Keep STIX, product names and jargon out of research post titles; the description can carry them. The title and description must accurately describe the article the reader will get. Treat them as a contract with the reader, not an aspiration for what the post might eventually contain.
 
+Start with the article’s central finding and why it matters to a practitioner.
+For example, “ARTEX isn’t the scary part. The alert volume is.” gives SOC
+teams a reason to read about the effect of repeated attacks on their queue.
+Okta is the worked example, so it belongs in the description or body.
+When a tutorial requires a specific platform, make that clear in the title.
+
+Proofread the title against the finished body. State the main point in one
+sentence, then read the headline alone. Does it capture that point? What
+would make a practitioner click and share it with a colleague? Rewrite a
+headline that only names the topic or highlights a passing example.
+
 Do not put a search window, collection date range or feed state in a research
 title. Those are drafting mechanics, not the story. Never call posts
 "subscribed-feed items" or similar; call them posts or reports.
@@ -131,7 +142,14 @@ understand or do after reading.
 
 Research and incident posts are about the incident, not about STIX. Tell the story in plain language (what happened, who saw what, who is blamed and on what evidence, what is still unknown, what defenders can do) and let the embedded graphs illustrate it.
 
-Present product research as a finding, not as a diary of search mechanics.
+Keep product instructions and explanations of how products work out of Research.
+This includes UI steps, API recipes and product internals. Put product tutorials
+and implementation walkthroughs in Guides. Research can cite product-hosted
+reports and describe analytical methods that affect how readers interpret the
+evidence.
+Keep job status, workspace visibility and editorial hand-offs in the review notes.
+In the final pass, cut each sentence about the work unless it explains a
+reader-relevant result, limitation or method needed to interpret the evidence.
 "Obstracts found ten posts covering the compromise" is acceptable when the
 count is a finding. Never write "a title-filtered search of subscribed feeds
 between these dates returned ten results." Omit query wording, feed state,
@@ -151,13 +169,22 @@ mainly explain or promote a dogesec product.
 - ATT&CK techniques, CVEs, Sigma rules and indicators are part of the threat intelligence and belong in the prose; STIX IDs belong only in the reference appendix.
 - Tutorials and posts whose subject is STIX itself are the exception: there the modelling is the story.
 
+### Research source links
+
+- Link publisher blogs and articles to their Obstracts posts. If the blog is missing from Obstracts, add the source and process the cited post.
+- Link PDFs and non-blog web pages to their Stixify reports. Upload missing sources to Stixify and verify processing completes. Mark reports from public sources TLP:CLEAR.
+- Use verified Stixify or Obstracts records for all reader-facing citations to research sources, including citations in tables and graphs. When a publisher update is missing from the archive, refresh the record or create a clearly labeled defensive summary that covers the cited finding. Flag unresolved source links in review before publishing.
+- Refresh a stale Obstracts archive before citing a finding added in a publisher update. After processing, open the public record and verify that the archived content includes the dated finding.
+- If the full source cannot be processed safely, prepare a defensive summary for Stixify. Label it as an editorial summary, identify the publisher and document, and distinguish the publisher’s observations from defensive recommendations. Keep exploit instructions and payloads out of the summary. Use TLP:CLEAR for summaries of public material and verify the public report before linking it.
+- Keep those links inline with the source and claim, including in reference tables. Use the same checks when revising older posts.
+
 ### The shape of a research post
 
 Every research post is about a different incident and should read that way, but this shape works for most of them. Use the sections that fit the story, rename them for the incident, and merge or drop the rest. Headings are short and plain, often a phrase from the story ("Two nights, 800 stores", "Who France blames"), never "Background" or "Analysis".
 
 1. **tl;dr**: three bullets of hard facts about the incident (scale, timing, who is blamed), with no modelling and no product.
 2. **What happened**: open on the incident itself, told as a scene with the concrete details a reader remembers (the time, the place, the number, the thing that broke). Explain any technology the story depends on here, in a few plain sentences, before it is needed.
-3. **What the reporting says, and where it disagrees**: how much coverage there was (from Obstracts or Stixify), what the reports disagree on, and a table of the primary sources: who each is, what it saw first-hand, and what it lacks. Link each source name to its report page in the product. Follow the table with a short paragraph on where the reports overlap and where they contradict each other.
+3. **What the reporting says, and where it disagrees**: how much coverage there was (from Obstracts or Stixify), what the reports disagree on, and a table of the primary sources: who each is, what it saw first-hand, and what it lacks. Use the [research source link rules](#research-source-links) for each source name. Follow the table with a short paragraph on where the reports overlap and where they contradict each other.
 4. **Who is blamed, and on what evidence**: the attribution, who made it and when, the evidence they gave as a short list, the actor's aliases and history where it helps. Say plainly what is not attributed.
 5. **Claims, rumours and dead ends** (when there are any): the claim, who repeated it, who assessed it and what they found, and why it still matters to record.
 6. **How the attack worked**: the steps in order, as a numbered list with the ATT&CK technique name and a linked ID for each step, and the Attack Flow graph. Explain mechanisms in plain language (how a fridge becomes a heater), and keep separate the steps that matter separately.
@@ -180,7 +207,7 @@ Explain the subject of the post in detail; keep everything around it short.
 - Say where the evidence is, not how it got there. "The reports are stored publicly in Stixify" is enough. Do not narrate uploads or describe product features when the product is not the subject.
 - Don't explain our own products' UI (dossiers, profiles, scores, settings) unless the post is about that feature. No screenshots of product screens that only show the step happened.
 - Don't narrate logistics: how a source was saved, redirects, file conversions, why a link points where it does. Link the source and move on.
-- Introduce sources once, in a table (source, what it saw, what it lacks). When the post works from reports processed in Stixify or Obstracts, link each source name to its report page in that product, not to the original article, and don't repeat the sources as a separate link list later.
+- Introduce sources once, in a table (source, what it saw, what it lacks). Follow the research source link rules in the prose and table. Keep citations with the claims they support.
 - Present the data, graphs and objects in a post as things that exist. Don't narrate how they were made: no "added by hand", "an analyst corrected", "rebuilt", "I created".
 - If a sentence could be deleted without the reader losing a fact they need, delete it.
 - Don't teach STIX basics (what a property holds, value ranges, spec mappings, what an object type is). Link the beginners' guide once and assume the reader can follow it. Explain only what is specific to the post's example.
@@ -210,7 +237,7 @@ Try to include novel ways of looking at things by bringing in existing concepts 
 
 ## Structure
 
-- Specific title
+- A title that conveys the central finding and its stakes, omitting vendors used only as examples
 - A tl;dr with no more than 3 short bullets saying what the reader will take away. Match the bullets to the kind of post:
   - Research and incident posts: lead with hard facts about the subject itself ("$6.34 billion drained from Binance's hot wallets in under four hours"): money lost, time taken, scale. Not the post's modelling internals.
   - Tutorials and proposals: state the idea or capability the reader leaves with ("A Sigma rule says what matched. An `AGENTS.md` beside it tells an agent what to ask, how to reach a verdict and what it may do").

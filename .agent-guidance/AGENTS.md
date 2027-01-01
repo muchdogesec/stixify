@@ -215,6 +215,16 @@ shared CI, dependency, security, release, and operational improvements
 consistently across the product components when they have the same need, while
 still running each repository's own required checks before merge.
 
+## GitHub Actions usage
+
+Keep billed GitHub Actions usage for `muchdogesec` below 50,000 minutes
+per billing month. Run relevant checks locally and batch related changes
+before pushing. Check existing runs before triggering CI and use the
+smallest run that provides the evidence needed. Preserve required checks,
+release gates, and deployment verification. Follow the
+[GitHub Actions cost guidance](docs/platform/build-and-deploy.md#github-actions-usage)
+when pushing, retrying runs, changing workflows, or reviewing usage.
+
 ## Parallel work across chats
 
 For substantial tasks with two or more independent workstreams, use multiple
@@ -291,7 +301,44 @@ or branded documentation, read the applicable [brand and writing guidance](docs/
 Get the current assets, colour tokens and product names from the
 [dogesec brand kit](https://xn--8k8h.dogesec.com/).
 
+Keep the public www sites for Obstracts, Stixify, Vulmatch, CTI Butler and
+SIEM Rules on the [same product website template](docs/brand/visual-identity.md#product-website-template).
+Check all five sites when changing shared layout or behaviour and run the
+automated parity check before merging.
+
+Use dogesec brand assets and the [dogesec voice and copy guide](docs/brand/voice.md)
+for dogesec and its products, including social drafts and published posts.
+Never use the Signals Corps social or voice skills for dogesec work.
+
 In dogesec social posts, use an in-platform mention for each company named
 in the copy when its official account can be verified. Check the account
 on the platform before publishing. Leave the company name as plain text
 if its official account is unavailable or uncertain.
+
+For LinkedIn and X, follow the [blog promotion checks](docs/brand/voice.md#blog-promotion-on-linkedin-and-x)
+when drafting, editing or scheduling. Lead with the article’s main point.
+Verify the LinkedIn link preview before scheduling. Promote Obstracts Weekly
+only once per platform through its approved launch.
+
+Leave one blank line between the hook, supporting paragraphs, link and
+hashtags. Verify the rendered spacing after saving and on the live post.
+
+Close with “In this post, …” and the concrete reader benefit before the URL.
+Hold scheduling and edits until the native preview is verified and a separate
+proofreading agent passes the exact final copy against the article and user
+requirements. Record both checks and repeat them after changes. For a live
+post missing its card, hold edits until the live preview is visible.
+
+## Product integration releases
+
+When adding, changing or removing an app integration, update the matching
+product website’s /ai-agents/ page in the same task. Include setup prompts,
+authentication, eligibility, docs, links and any related homepage copy.
+Treat tool schemas, permissions, REST operations and plan changes as
+integration changes. Review the five website prompts and access notes against
+the app’s setup examples and actual backend capabilities in both directions.
+Run the canonical sync check for every affected product before release.
+Follow the [integration release steps](docs/platform/product-integrations.md).
+Ship the website immediately with the authorised app release and verify both
+live before closing the task. Apply shared changes to every affected product.
+Keep the company website out of this workflow.

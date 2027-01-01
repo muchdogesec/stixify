@@ -82,6 +82,10 @@ for cleanup. Remove only the resources created for the test, including fixture
 reports, temporary credentials and test archive objects, then verify cleanup.
 Do not reuse customer teams or customer reports as fixtures.
 
+## Public-source report imports
+
+For editorial uploads of publicly available source reports, select TLP:CLEAR at creation. Verify the report is publicly accessible before citing it in public copy. Record the original publisher URL in the report’s Sources field.
+
 ## Supporting repositories
 
 `file2txt`, `txt2stix`, `dogesec_commons`, `stix2arango`, `web_commons`,
