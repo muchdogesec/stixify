@@ -1,7 +1,7 @@
 # Shared guidance upstream
 
 - Repository: https://github.com/muchdogesec/agent-guidance
-- Pinned commit: `297529d575cbdc9808d4db67783c341246bcccdd`
+- Pinned commit: `b674468ff053c91b95faec092a5253c1aa051a90`
 - Vendored bootstrap: `.agent-guidance/AGENTS.md`
 - Vendored product/platform guidance: `.agent-guidance/docs/`
 
